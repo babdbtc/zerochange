@@ -118,26 +118,116 @@ pub struct ChainTip {
     pub hash: BlockHash,
 }
 
-/// Async interface to a Bitcoin wallet + chain node (Core RPC or simulator).
-pub trait BitcoinBackend: Send + Sync {
+/// Async interface to Bitcoin chain data and transaction broadcast
+/// (Bitcoin Core RPC, Esplora, or [`SimChain`]).
+pub trait ChainSource: Send + Sync {
     fn network(&self) -> Network;
 
     fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>>;
 
-    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>>;
-
-    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>>;
-
     fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>>;
-
-    fn sign_psbt(&self, psbt: &Psbt) -> BoxFuture<'_, Result<Psbt, BtcError>>;
 
     fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>>;
 
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>>;
+}
+
+/// Async interface to a Bitcoin wallet capable of listing UTXOs, generating fresh addresses,
+/// signing explicitly allowlisted PSBT inputs, and optionally exporting PoDLE secret keys.
+pub trait BitcoinWallet: Send + Sync {
+    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>>;
+
+    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>>;
+
+    /// Signs ONLY wallet-owned inputs in `psbt` whose outpoints appear in `inputs_to_sign`.
+    ///
+    /// Implementations MUST refuse (return [`BtcError::Signing`]) if the PSBT contains a
+    /// wallet-owned input outside `inputs_to_sign` rather than silently signing unapproved inputs.
+    fn sign_psbt_inputs(
+        &self,
+        psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
+    ) -> BoxFuture<'_, Result<Psbt, BtcError>>;
 
     fn secret_key_for_outpoint(
         &self,
         outpoint: OutPoint,
     ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>>;
+}
+
+/// Combined Bitcoin chain data source and wallet.
+///
+/// Automatically implemented for any type implementing both [`ChainSource`] and [`BitcoinWallet`],
+/// or composed from separate implementations via [`SplitBackend`].
+pub trait BitcoinBackend: ChainSource + BitcoinWallet {}
+
+impl<T: ChainSource + BitcoinWallet> BitcoinBackend for T {}
+
+/// Composes an independent [`ChainSource`] (e.g. Core RPC or Esplora) and [`BitcoinWallet`]
+/// (e.g. BDK or [`SimWallet`]) into a single [`BitcoinBackend`].
+#[derive(Clone, Debug)]
+pub struct SplitBackend<C, W> {
+    chain: C,
+    wallet: W,
+}
+
+impl<C, W> SplitBackend<C, W> {
+    pub fn new(chain: C, wallet: W) -> Self {
+        Self { chain, wallet }
+    }
+
+    pub fn chain(&self) -> &C {
+        &self.chain
+    }
+
+    pub fn wallet(&self) -> &W {
+        &self.wallet
+    }
+}
+
+impl<C: ChainSource, W: Send + Sync> ChainSource for SplitBackend<C, W> {
+    fn network(&self) -> Network {
+        self.chain.network()
+    }
+
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
+        self.chain.tip()
+    }
+
+    fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
+        self.chain.get_txout(outpoint)
+    }
+
+    fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
+        self.chain.broadcast(tx)
+    }
+
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>> {
+        self.chain.checkpoint(height)
+    }
+}
+
+impl<C: Send + Sync, W: BitcoinWallet> BitcoinWallet for SplitBackend<C, W> {
+    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
+        self.wallet.list_unspent(min_conf)
+    }
+
+    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
+        self.wallet.fresh_address()
+    }
+
+    fn sign_psbt_inputs(
+        &self,
+        psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
+    ) -> BoxFuture<'_, Result<Psbt, BtcError>> {
+        self.wallet.sign_psbt_inputs(psbt, inputs_to_sign)
+    }
+
+    fn secret_key_for_outpoint(
+        &self,
+        outpoint: OutPoint,
+    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+        self.wallet.secret_key_for_outpoint(outpoint)
+    }
 }

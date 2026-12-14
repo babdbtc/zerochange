@@ -1,388 +1,37 @@
 //! Full cryptographic end-to-end tests for ZeroChange CoinJoin & PayJoin over real
 //! `licash_hub::Hub`, `licash_wallet::Wallet`, `SimChain`, `SimWallet`, and localhost `axum` HTTP.
 
+mod common;
+
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use bitcoin::hashes::Hash as _;
-use bitcoin::{Address, Amount, Network, OutPoint, Psbt, Transaction, TxOut, Txid};
-use licash::address::{Address as LicashAddress, Ephemeral, OwnerKeys};
-use licash::authorization::{Authorization, SignedProposal};
-use licash::claim::Branch;
-use licash::crypto::tagged_hash;
-use licash::note::{IssuerKeys, Keyset, Note};
-use licash::spend::{ChainProfile, Output, Proposal, SpendWitness};
-use licash_api::{
-    Code, Evidenced, Inquire, Issued, Lock, LockState as ApiLockState, Locked, Offer, Offered,
-    Payment, Problem, Refund, RefundReleased, Released, Settle, Settled, SpendFee,
-};
-use licash_hub::{Error as HubError, Hub, Policy, Reads, Settled as HubSettled, Timing};
-use licash_wallet::{LockState, Msat, Protection, Response, Transport, TxLockTerms, Wallet};
+use bitcoin::{Address, Amount, Network, OutPoint, Transaction, TxOut, Txid};
+use licash::spend::ChainProfile;
+use licash_api::Settled;
+use licash_wallet::{LockState, Msat, TxLockTerms};
 use reqwest::StatusCode;
-use std::str::FromStr;
-use std::time::Duration;
-use tempfile::TempDir;
 use tokio::net::TcpListener;
-use zerochange_btc::{BitcoinBackend, BoxFuture, BtcError, ChainTip, SimChain, SimWallet, WalletUtxo};
-use zerochange_core::{CoinJoinOutcome, MakerConfig, MakerService, TakerClient, TakerConfig};
+use zerochange_btc::{
+    BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, SimChain, SimWallet, SplitBackend,
+};
+use zerochange_core::{
+    CoinJoinOutcome, HeadroomContext, HeadroomProvider, HttpTransport, MakerConfig, MakerService,
+    RoundConfig, TakerClient,
+};
 use zerochange_proto::{
     build_changeless_coinjoin, psbt_to_base64, AbortRequest, FillRequest, MakerContribution,
     MakerFillResponse, PodleProof, RoundMode, SignRequest, TakerContribution, UtxoRef,
 };
 
-const HUB_URL: &str = "http://hub.test";
-const HUB_FEE: SpendFee = SpendFee {
-    base: Msat::sats(2),
+use common::{
+    create_licash_wallet, default_maker_config, held_ecash, InProcessHub, InProcessTransport,
+    TestWallet, HUB_URL,
 };
-
-const TEST_TIMING: Timing = Timing {
-    window: 100,
-    reaction: 2,
-    min_depth: 1,
-    tx_min_depth: 1,
-    max_headers: 4032,
-    bury: 6,
-    max_lag: 120,
-};
-
-/// Self-contained in-process LiCash Hub wired to a `SimChain` and implementing `Transport`.
-struct InProcessHub {
-    url: String,
-    hub: Arc<Hub>,
-    seed_path: PathBuf,
-    last_synced_height: Mutex<u32>,
-    _dir: TempDir,
-}
-
-impl InProcessHub {
-    fn new(url: &str, sim_chain: &SimChain) -> Arc<Self> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let seed_path = dir.path().join("seed");
-        let db_path = dir.path().join("hub.sqlite");
-
-        Hub::init(&seed_path, &db_path).expect("Hub::init");
-        let policy = Policy {
-            spend: HUB_FEE,
-            lock: HUB_FEE,
-            refund: HUB_FEE,
-            output_msat: Msat::ZERO,
-            timing: TEST_TIMING,
-        };
-        let hub = Arc::new(Hub::open(&seed_path, &db_path, policy).expect("Hub::open"));
-        // Enable tx-locks and wide 64-output branches on the hub.
-        hub.read_with(Arc::new(|| Reads::wide(100_000)));
-
-        // Anchor the hub to genesis checkpoint 0 from SimChain.
-        let genesis_cp = sim_chain.checkpoint(0).expect("genesis checkpoint");
-        hub.add_checkpoint(&genesis_cp).expect("add_checkpoint(0)");
-
-        let instance = Arc::new(Self {
-            url: url.trim_end_matches('/').to_string(),
-            hub,
-            seed_path,
-            last_synced_height: Mutex::new(0),
-            _dir: dir,
-        });
-        instance.sync_from_sim(sim_chain);
-        instance
-    }
-
-    /// Feeds every newly mined `SimChain` block to `hub.observe` and marks the tip `hub.synced`.
-    fn sync_from_sim(&self, sim_chain: &SimChain) {
-        let mut last = self.last_synced_height.lock().expect("sync lock");
-        let blocks = sim_chain.blocks_from(*last + 1);
-        for (height, block) in blocks {
-            self.hub
-                .observe(height, &block)
-                .expect("hub.observe block");
-            *last = height;
-        }
-        let tip = sim_chain.tip();
-        if tip.height > 0 {
-            let reached = self
-                .hub
-                .synced(tip.height, &tip.hash.to_byte_array())
-                .expect("hub.synced");
-            assert!(reached, "hub did not reach synced tip height {}", tip.height);
-        }
-    }
-
-    fn issuer(&self) -> (IssuerKeys, Keyset) {
-        let text = std::fs::read_to_string(&self.seed_path).expect("read hub seed");
-        let mut seed = [0u8; 32];
-        hex::decode_to_slice(text.trim(), &mut seed).expect("decode hub seed hex");
-        let keys = IssuerKeys::from_seed(&seed, 0);
-        let keyset = keys.keyset().clone();
-        (keys, keyset)
-    }
-
-    /// Mints a real blind-value LiCash payment of `amount_sat` to `to` using the hub's `IssuerKeys`.
-    fn mint_payment(&self, to: &LicashAddress, amount_sat: u64) -> Payment {
-        let (keys, keyset) = self.issuer();
-        let amount = Msat::sats(amount_sat);
-        let fee = self.hub.info().policy.fees().spending().due(1);
-        let payer = OwnerKeys::from_seed(&[0xfa; 32]).expect("payer owner keys");
-        let (note, minted) = mint_note(&keys, &payer, amount + fee);
-
-        let ephemeral = Ephemeral::random();
-        let output = ephemeral
-            .derive(to, amount, Branch::Pay, 0)
-            .expect("derive output");
-        let proposal = Proposal::new(
-            &keyset,
-            vec![note.message().clone()],
-            ephemeral.public(),
-            vec![Output::from_derivation(&keyset, &output).expect("output from derivation")],
-            fee,
-            None,
-        )
-        .expect("build mint proposal");
-        let witness = SpendWitness::prove(
-            &keyset,
-            &proposal,
-            &[note.to_value().expect("note to value")],
-            &[output.opening().clone()],
-        )
-        .expect("prove mint spend");
-        let grant = self.hub.offer(&proposal, &witness).expect("hub.offer");
-        let owner_secret = minted
-            .ownership()
-            .owner_secret(payer.spend_secret())
-            .expect("owner secret");
-        let signed = SignedProposal::sign(
-            &keyset,
-            proposal,
-            Authorization::Granted(Box::new(grant)),
-            &[owner_secret],
-        )
-        .expect("sign mint proposal");
-        let unlock = self.hub.release(&signed, &witness).expect("hub.release");
-        Payment::new(&self.url, &signed, &unlock)
-    }
-
-    fn serve(&self, url: &str, body: Option<Vec<u8>>) -> Result<Response, String> {
-        let at = url.find("/v1/").ok_or_else(|| "no /v1/ path".to_string())?;
-        let (site, path) = url.split_at(at);
-        if site.trim_end_matches('/') != self.url {
-            return Err(format!("unknown hub host: {site}"));
-        }
-
-        let answer = match (path, body) {
-            (licash_api::INFO, None) => {
-                let info = self.hub.advertise().map_err(hub_problem);
-                info.map(|i| serde_json::to_vec(&i).expect("serialize info"))
-            }
-            (path, None) if path.starts_with("/v1/lock/") => {
-                serve_lock_state(&self.hub, &path["/v1/lock/".len()..])
-            }
-            (path, Some(body)) => serve_post(&self.hub, path, &body),
-            _ => Err(Problem::invalid("no such route")),
-        };
-
-        Ok(match answer {
-            Ok(body) => Response { status: 200, body },
-            Err(problem) => Response {
-                status: problem.code.status(),
-                body: serde_json::to_vec(&problem).expect("serialize problem"),
-            },
-        })
-    }
-}
-
-fn mint_note(
-    keys: &IssuerKeys,
-    to: &OwnerKeys,
-    amount: Msat,
-) -> (Note, licash::note::Derivation) {
-    let d = Ephemeral::random()
-        .derive(&to.address(), amount, Branch::Pay, 0)
-        .expect("derive minted note");
-    let c = d.commitment(keys.keyset());
-    let ctx = tagged_hash("zerochange/test/mint", &[&c.0]);
-    let issued = keys.value().issue(&ctx, 0, &c).expect("issue note");
-    let note = Note::new(keys.keyset(), d.opening(), ctx, 0, issued).expect("Note::new");
-    (note, d)
-}
-
-fn serve_post(hub: &Hub, path: &str, body: &[u8]) -> Result<Vec<u8>, Problem> {
-    let json_err = |e: serde_json::Error| Problem::invalid(e.to_string());
-    let lookup = |id: &[u8; 32]| hub.keyset(id);
-
-    let encoded = match path {
-        licash_api::OFFER => {
-            let offer: Offer = serde_json::from_slice(body).map_err(json_err)?;
-            let (proposal, witness) = offer.decode(lookup)?;
-            let holds = offer.holds()?;
-            let grant = hub
-                .offer_held(&proposal, &witness, holds.as_deref())
-                .map_err(hub_problem)?;
-            serde_json::to_vec(&Offered::new(&grant)?)
-        }
-        licash_api::INQUIRE => {
-            let inquire: Inquire = serde_json::from_slice(body).map_err(json_err)?;
-            let (keyset, at, notes) = inquire.decode()?;
-            let evidence = hub.inquire(&keyset, at, &notes).map_err(hub_problem)?;
-            serde_json::to_vec(&Evidenced::new(&evidence))
-        }
-        licash_api::RELEASE => {
-            let release: licash_api::inbox::Release =
-                serde_json::from_slice(body).map_err(json_err)?;
-            let (signed, witness) = release.release.decode(lookup)?;
-            let unlock = hub.release(&signed, &witness).map_err(hub_problem)?;
-            serde_json::to_vec(&licash_api::inbox::Released {
-                released: Released::new(&unlock),
-                kept: false,
-            })
-        }
-        licash_api::LOCK => {
-            let lock: Lock = serde_json::from_slice(body).map_err(json_err)?;
-            let (signed, witness) = lock.decode(lookup)?;
-            let cert = match lock.transaction() {
-                Some(tx) => hub.lock_tx(&signed, &witness, tx),
-                None => hub.lock(&signed, &witness),
-            }
-            .map_err(hub_problem)?;
-            serde_json::to_vec(&Locked::new(&cert))
-        }
-        decide if decide.starts_with("/v1/lock/") && decide.ends_with("/decide") => {
-            let id_str = &decide["/v1/lock/".len()..decide.len() - "/decide".len()];
-            let id = licash_api::lock_id(id_str)?;
-            let decision = hub.decide(&id).map_err(hub_problem)?;
-            let branch = match decision.branch {
-                HubSettled::Pay => Settled::Pay,
-                HubSettled::Refund => Settled::Refund,
-            };
-            serde_json::to_vec(&licash_api::Decided {
-                branch,
-                issuances: Issued::new(&decision.issued).issuances,
-            })
-        }
-        licash_api::SETTLE => {
-            let settle: Settle = serde_json::from_slice(body).map_err(json_err)?;
-            let (id, preimage) = settle.decode()?;
-            let issued = hub.settle(&id, &preimage).map_err(hub_problem)?;
-            serde_json::to_vec(&Issued::new(&issued))
-        }
-        licash_api::REFUND => {
-            let refund: Refund = serde_json::from_slice(body).map_err(json_err)?;
-            let issued = hub.refund(&refund.decode()?).map_err(hub_problem)?;
-            serde_json::to_vec(&Issued::new(&issued))
-        }
-        licash_api::REFUND_RELEASED => {
-            let refund: RefundReleased = serde_json::from_slice(body).map_err(json_err)?;
-            let (id, releases) = refund.decode()?;
-            let issued = hub.refund_released(&id, &releases).map_err(hub_problem)?;
-            serde_json::to_vec(&Issued::new(&issued))
-        }
-        _ => return Err(Problem::invalid("no such route")),
-    };
-
-    Ok(encoded.expect("serialize response"))
-}
-
-fn serve_lock_state(hub: &Hub, id_str: &str) -> Result<Vec<u8>, Problem> {
-    let id = licash_api::lock_id(id_str)?;
-    if let Some(lock) = hub.tx_locked(&id).map_err(hub_problem)? {
-        let map_branch = |s: HubSettled| match s {
-            HubSettled::Pay => Settled::Pay,
-            HubSettled::Refund => Settled::Refund,
-        };
-        let mut state = ApiLockState::new(
-            &lock.proposal,
-            &lock.certificate,
-            lock.settled.map(map_branch),
-            None,
-        )
-        .with_signatures(&hub.lock_signatures(&id).map_err(hub_problem)?)
-        .of_transaction(lock.decision.map(map_branch));
-        if let Some(cp) = hub
-            .checkpoint_named(lock.terms.checkpoint())
-            .map_err(hub_problem)?
-        {
-            state = state.with_checkpoint(&cp);
-        }
-        return Ok(serde_json::to_vec(&state).expect("serialize lock state"));
-    }
-    let lock = hub.locked(&id).map_err(hub_problem)?;
-    let signatures = hub.lock_signatures(&id).map_err(hub_problem)?;
-    let settled = lock.settled.map(|s| match s {
-        HubSettled::Pay => Settled::Pay,
-        HubSettled::Refund => Settled::Refund,
-    });
-    let state = ApiLockState::new(&lock.proposal, &lock.certificate, settled, lock.preimage)
-        .with_signatures(&signatures);
-    Ok(serde_json::to_vec(&state).expect("serialize lock state"))
-}
-
-fn hub_problem(err: HubError) -> Problem {
-    let code = match &err {
-        HubError::Refused(r) => r.code(),
-        HubError::Invalid(_) => Code::Invalid,
-        _ => Code::Unavailable,
-    };
-    Problem::new(code, err.to_string())
-}
-
-#[derive(Clone)]
-struct InProcessTransport(Arc<InProcessHub>);
-
-impl Transport for InProcessTransport {
-    fn request(
-        &self,
-        url: &str,
-        body: Option<Vec<u8>>,
-    ) -> impl std::future::Future<Output = Result<Response, String>> + Send {
-        let hub = self.0.clone();
-        let url = url.to_string();
-        async move { hub.serve(&url, body) }
-    }
-}
-
-struct TestWallet {
-    wallet: Arc<Wallet<InProcessTransport>>,
-    _dir: TempDir,
-}
-
-async fn create_licash_wallet(
-    hub: &Arc<InProcessHub>,
-    seed: u8,
-    sim_chain: Option<&SimChain>,
-) -> TestWallet {
-    let dir = tempfile::tempdir().expect("wallet tempdir");
-    let wallet = Arc::new(
-        Wallet::create(
-            &dir.path().join("wallet.sqlite"),
-            &[seed; 32],
-            ChainProfile::Core30DefaultRegtest,
-            InProcessTransport(hub.clone()),
-        )
-        .expect("Wallet::create"),
-    );
-    wallet.add_hub(HUB_URL).await.expect("wallet.add_hub");
-
-    if let Some(chain) = sim_chain {
-        wallet.guard_reveals(Arc::new(|r| match r.tx {
-            Some(_) => Ok(Protection::Claimable),
-            None => Ok(Protection::NoContract),
-        }));
-        let chain_clone = chain.clone();
-        wallet.see_checkpoints(Arc::new(move |height| {
-            let cp = chain_clone.checkpoint(height);
-            Box::pin(async move { cp.map_err(|e| e.to_string()) })
-        }));
-    }
-
-    TestWallet { wallet, _dir: dir }
-}
-
-fn held_ecash(wallet: &Wallet<InProcessTransport>) -> Msat {
-    wallet
-        .balance()
-        .expect("wallet.balance")
-        .first()
-        .map_or(Msat::ZERO, |b| b.available)
-}
 
 struct RunningMaker {
     service: Arc<MakerService<InProcessTransport, SimWallet>>,
@@ -425,27 +74,6 @@ async fn spawn_maker(
     }
 }
 
-fn default_maker_config(id: &str) -> MakerConfig {
-    MakerConfig {
-        hub_url: HUB_URL.to_string(),
-        maker_id: id.to_string(),
-        network: "regtest".to_string(),
-        min_equal_sat: 1_000_000,
-        max_equal_sat: 10_000_000,
-        max_ecash_change_sat: 1_000_000,
-        fee_base_sat: 500,
-        fee_ppm: 500,
-        min_depth: 1,
-        max_expiry_blocks: 60,
-        min_confirmations: 1,
-        modes: vec![RoundMode::CoinJoin, RoundMode::PayJoin],
-        require_podle: true,
-        refuse_signing_for_test: false,
-        state_db_path: None,
-        reservation_ttl_secs: 120,
-    }
-}
-
 #[tokio::test]
 async fn changeless_coinjoin_3_makers_happy_path() {
     let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
@@ -473,23 +101,26 @@ async fn changeless_coinjoin_3_makers_happy_path() {
     let miner_fee_sat = 2_000u64;
     let depth = 1u32;
 
-    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone())
-        .expect("TakerClient::new");
+    let transport = HttpTransport::direct(makers.iter().map(|m| m.url.clone()).collect())
+        .expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::CoinJoin,
-            equal_sat,
-            miner_fee_sat,
-            conflict_fee_sat: 1_000,
-            maker_urls: makers.iter().map(|m| m.url.clone()).collect(),
-            min_makers: 3,
-            lock_expiry_blocks: 40,
-            min_depth: depth,
-            min_confirmations: 1,
-            recipient_address: None,
-            skip_broadcast_for_test: false,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat,
+                miner_fee_sat,
+                conflict_fee_sat: 1_000,
+                min_makers: 3,
+                lock_expiry_blocks: 40,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
         .await
         .expect("run_round happy path");
 
@@ -534,7 +165,10 @@ async fn changeless_coinjoin_3_makers_happy_path() {
         let excess = fund_sat - equal_sat;
         let fee = maker.service.offer().fee_for(equal_sat);
         let expected_payout = excess + fee;
-        assert_eq!(paid_map.get(&maker.service.config().maker_id), Some(&expected_payout));
+        assert_eq!(
+            paid_map.get(&maker.service.config().maker_id),
+            Some(&expected_payout)
+        );
 
         let settled = maker
             .service
@@ -587,23 +221,26 @@ async fn flaky_maker_abort_triggers_conflict_and_tx_lock_refund() {
     ];
 
     let depth = 1u32;
-    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone())
-        .expect("TakerClient::new");
+    let transport = HttpTransport::direct(makers.iter().map(|m| m.url.clone()).collect())
+        .expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::CoinJoin,
-            equal_sat: 5_000_000,
-            miner_fee_sat: 2_000,
-            conflict_fee_sat: 1_500,
-            maker_urls: makers.iter().map(|m| m.url.clone()).collect(),
-            min_makers: 3,
-            lock_expiry_blocks: 40,
-            min_depth: depth,
-            min_confirmations: 1,
-            recipient_address: None,
-            skip_broadcast_for_test: false,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat: 5_000_000,
+                miner_fee_sat: 2_000,
+                conflict_fee_sat: 1_500,
+                min_makers: 3,
+                lock_expiry_blocks: 40,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
         .await
         .expect("run_round should return AbortedWithConflict");
 
@@ -674,23 +311,26 @@ async fn taker_withholding_pays_makers_by_default_at_expiry() {
     ];
 
     let equal_sat = 5_000_000u64;
-    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone())
-        .expect("TakerClient::new");
+    let transport = HttpTransport::direct(makers.iter().map(|m| m.url.clone()).collect())
+        .expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::CoinJoin,
-            equal_sat,
-            miner_fee_sat: 2_000,
-            conflict_fee_sat: 1_000,
-            maker_urls: makers.iter().map(|m| m.url.clone()).collect(),
-            min_makers: 2,
-            lock_expiry_blocks: 12,
-            min_depth: 1,
-            min_confirmations: 1,
-            recipient_address: None,
-            skip_broadcast_for_test: true,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat,
+                miner_fee_sat: 2_000,
+                conflict_fee_sat: 1_000,
+                min_makers: 2,
+                lock_expiry_blocks: 12,
+                min_depth: 1,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: true,
+            },
+        )
         .await
         .expect("run_round withheld");
 
@@ -759,23 +399,25 @@ async fn two_party_changeless_payjoin_change_to_ecash() {
     let miner_fee_sat = 1_500u64;
     let depth = 1u32;
 
-    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone())
-        .expect("TakerClient::new");
+    let transport = HttpTransport::direct(vec![lp.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::PayJoin,
-            equal_sat: payment_sat,
-            miner_fee_sat,
-            conflict_fee_sat: 1_000,
-            maker_urls: vec![lp.url.clone()],
-            min_makers: 1,
-            lock_expiry_blocks: 30,
-            min_depth: depth,
-            min_confirmations: 1,
-            recipient_address: Some(recipient_address.clone()),
-            skip_broadcast_for_test: false,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::PayJoin,
+                equal_sat: payment_sat,
+                miner_fee_sat,
+                conflict_fee_sat: 1_000,
+                min_makers: 1,
+                lock_expiry_blocks: 30,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: Some(recipient_address.clone()),
+                skip_broadcast_for_test: false,
+            },
+        )
         .await
         .expect("payjoin run_round");
 
@@ -838,9 +480,6 @@ async fn podle_replay_and_headroom_enforcement() {
     cfg.max_equal_sat = 6_000_000;
     cfg.require_podle = true;
 
-    // Maker UTXO = 5_030_000 sat.
-    // For equal_sat = 5_000_000: excess = 30_000, fee = 3_000 => payout = 33_000 <= 50_000 (allowed).
-    // For equal_sat = 4_900_000: excess = 130_000, fee = 2_950 => payout = 132_950 > 50_000 (rejected!).
     let maker = spawn_maker(&hub, &sim, 51, cfg, 5_030_000).await;
     let http = reqwest::Client::new();
 
@@ -868,7 +507,6 @@ async fn podle_replay_and_headroom_enforcement() {
     assert!(resp_1.status().is_success(), "first fill should succeed");
     let fill_1_body: MakerFillResponse = resp_1.json().await.expect("fill 1 json");
 
-    // Abort round-1 using its valid abort_token so UTXO and headroom are released before testing replay.
     let abort_resp = http
         .post(format!("{}/v1/abort", maker.url))
         .json(&AbortRequest {
@@ -882,7 +520,6 @@ async fn podle_replay_and_headroom_enforcement() {
     assert!(abort_resp.status().is_success());
     assert_eq!(maker.service.available_headroom_sat(), 50_000);
 
-    // Replay same PoDLE secret key on a new round_id -> must be rejected with 4xx!
     let podle_replay = PodleProof::create(&sk_a, utxo_a.outpoint, "round-2").expect("podle 2");
     let fill_replay = FillRequest {
         round_id: "round-2".to_string(),
@@ -1205,8 +842,6 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
     let taker_utxo = sim.fund(&taker_btc, 5_500_000).expect("fund taker");
     hub.sync_from_sim(&sim);
 
-    // Capture the Taker's secret key before the CoinJoin spends `taker_utxo` so we can
-    // attempt a PoDLE replay after restarting the Maker.
     let sk_taker = taker_btc
         .secret_key_for_outpoint(taker_utxo.outpoint)
         .await
@@ -1221,29 +856,31 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
     let state_db_path = state_dir.path().join("maker_state.sqlite");
 
     let mut cfg = default_maker_config("maker-persistent");
-    cfg.state_db_path = Some(state_db_path.clone());
+    cfg.state_db_path = Some(state_db_path);
     let maker_fund = 5_080_000u64;
     let equal_sat = 5_000_000u64;
     let maker = spawn_maker(&hub, &sim, 82, cfg.clone(), maker_fund).await;
     let max_headroom = cfg.max_ecash_change_sat;
 
-    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone())
-        .expect("TakerClient::new");
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::CoinJoin,
-            equal_sat,
-            miner_fee_sat: 2_000,
-            conflict_fee_sat: 1_000,
-            maker_urls: vec![maker.url.clone()],
-            min_makers: 1,
-            lock_expiry_blocks: 30,
-            min_depth: 1,
-            min_confirmations: 1,
-            recipient_address: None,
-            skip_broadcast_for_test: false,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat,
+                miner_fee_sat: 2_000,
+                conflict_fee_sat: 1_000,
+                min_makers: 1,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
         .await
         .expect("coinjoin round");
     assert!(matches!(outcome, CoinJoinOutcome::Broadcast { .. }));
@@ -1315,35 +952,24 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
     );
 }
 
-/// Wrapper around `SimWallet` that rejects broadcasting multi-input CoinJoin transactions
-/// (simulating a Maker UTXO double-spend or mempool rejection) while allowing 1-input conflict txs.
-struct FailingBroadcastBackend {
-    inner: Arc<SimWallet>,
+/// [`ChainSource`] wrapper around `SimChain` that rejects broadcasting multi-input CoinJoin
+/// transactions (simulating a Maker UTXO double-spend or mempool rejection) while allowing
+/// 1-input conflict refund transactions.
+struct FailingBroadcastChain {
+    inner: SimChain,
 }
 
-impl BitcoinBackend for FailingBroadcastBackend {
+impl ChainSource for FailingBroadcastChain {
     fn network(&self) -> Network {
         self.inner.network()
     }
 
     fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
-        self.inner.tip()
-    }
-
-    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
-        self.inner.list_unspent(min_conf)
-    }
-
-    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
-        self.inner.fresh_address()
+        ChainSource::tip(&self.inner)
     }
 
     fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
-        self.inner.get_txout(outpoint)
-    }
-
-    fn sign_psbt(&self, psbt: &Psbt) -> BoxFuture<'_, Result<Psbt, BtcError>> {
-        self.inner.sign_psbt(psbt)
+        ChainSource::get_txout(&self.inner, outpoint)
     }
 
     fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
@@ -1351,21 +977,14 @@ impl BitcoinBackend for FailingBroadcastBackend {
             let offending = tx.input[1].previous_output;
             return Box::pin(async move { Err(BtcError::DoubleSpend(offending)) });
         }
-        self.inner.broadcast(tx)
+        ChainSource::broadcast(&self.inner, tx)
     }
 
     fn checkpoint(
         &self,
         height: u32,
     ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
-        self.inner.checkpoint(height)
-    }
-
-    fn secret_key_for_outpoint(
-        &self,
-        outpoint: OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
-        self.inner.secret_key_for_outpoint(outpoint)
+        ChainSource::checkpoint(&self.inner, height)
     }
 }
 
@@ -1374,7 +993,7 @@ async fn broadcast_failure_after_lock_triggers_automatic_conflict_refund() {
     let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
     let hub = InProcessHub::new(HUB_URL, &sim);
 
-    let taker_sim = Arc::new(sim.new_wallet("taker"));
+    let taker_sim = sim.new_wallet("taker");
     sim.fund(&taker_sim, 5_500_000).expect("fund taker");
     hub.sync_from_sim(&sim);
 
@@ -1387,27 +1006,31 @@ async fn broadcast_failure_after_lock_triggers_automatic_conflict_refund() {
         spawn_maker(&hub, &sim, 93, default_maker_config("maker-2"), 5_075_000).await,
     ];
 
-    let failing_btc = Arc::new(FailingBroadcastBackend {
-        inner: taker_sim.clone(),
-    });
+    let failing_btc = Arc::new(SplitBackend::new(
+        FailingBroadcastChain { inner: sim.clone() },
+        taker_sim,
+    ));
     let depth = 1u32;
-    let taker =
-        TakerClient::new(taker_licash.wallet.clone(), failing_btc).expect("TakerClient::new");
+    let transport = HttpTransport::direct(makers.iter().map(|m| m.url.clone()).collect())
+        .expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), failing_btc);
     let outcome = taker
-        .run_round(&TakerConfig {
-            hub_url: HUB_URL.to_string(),
-            mode: RoundMode::CoinJoin,
-            equal_sat: 5_000_000,
-            miner_fee_sat: 2_000,
-            conflict_fee_sat: 1_500,
-            maker_urls: makers.iter().map(|m| m.url.clone()).collect(),
-            min_makers: 2,
-            lock_expiry_blocks: 40,
-            min_depth: depth,
-            min_confirmations: 1,
-            recipient_address: None,
-            skip_broadcast_for_test: false,
-        })
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat: 5_000_000,
+                miner_fee_sat: 2_000,
+                conflict_fee_sat: 1_500,
+                min_makers: 2,
+                lock_expiry_blocks: 40,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
         .await
         .expect("broadcast failure must automatically abort with conflict");
 
@@ -1450,4 +1073,323 @@ async fn broadcast_failure_after_lock_triggers_automatic_conflict_refund() {
             maker.service.config().max_ecash_change_sat
         );
     }
+}
+
+/// Regression test: a malicious Taker who includes an unoffered UTXO belonging to the Maker
+/// in the CoinJoin PSBT MUST be rejected BEFORE `accept_tx_lock` and MUST NEVER get a signature.
+#[tokio::test]
+async fn maker_rejects_psbt_spending_unoffered_maker_utxo() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    let taker_utxo = sim.fund(&taker_btc, 5_500_000).expect("fund taker");
+
+    // Fund Maker with TWO UTXOs: 5_050_000 (will be offered) and 5_200_000 (unoffered target).
+    let maker_btc = Arc::new(sim.new_wallet("maker-target"));
+    let _offered_utxo = sim.fund(&maker_btc, 5_050_000).expect("fund maker small");
+    let unoffered_utxo = sim.fund(&maker_btc, 5_200_000).expect("fund maker large");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 141, None).await;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), 500_000);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let maker_licash = create_licash_wallet(&hub, 142, Some(&sim)).await;
+    let maker_service = Arc::new(
+        MakerService::open(
+            maker_licash.wallet.clone(),
+            maker_btc.clone(),
+            default_maker_config("maker-target"),
+        )
+        .expect("MakerService::open"),
+    );
+
+    let equal_sat = 5_000_000u64;
+    let round_id = "round-unoffered-attack".to_string();
+    let sk_taker = taker_btc
+        .secret_key_for_outpoint(taker_utxo.outpoint)
+        .await
+        .expect("sk lookup")
+        .expect("sk present");
+    let podle = PodleProof::create(&sk_taker, taker_utxo.outpoint, &round_id).expect("podle");
+
+    let fill_resp = maker_service
+        .handle_fill_request(FillRequest {
+            round_id: round_id.clone(),
+            mode: RoundMode::CoinJoin,
+            hub: HUB_URL.to_string(),
+            equal_sat,
+            podle: Some(podle),
+        })
+        .await
+        .expect("fill must succeed");
+
+    // Maliciously add the Maker's unoffered UTXO as if it were a Taker input (draining it into Taker's change).
+    let evil_taker_contrib = TakerContribution {
+        inputs: vec![
+            UtxoRef {
+                txid: taker_utxo.outpoint.txid.to_string(),
+                vout: taker_utxo.outpoint.vout,
+                amount_sat: taker_utxo.amount_sat,
+                script_pubkey_hex: hex::encode(taker_utxo.script_pubkey.as_bytes()),
+            },
+            UtxoRef {
+                txid: unoffered_utxo.outpoint.txid.to_string(),
+                vout: unoffered_utxo.outpoint.vout,
+                amount_sat: unoffered_utxo.amount_sat,
+                script_pubkey_hex: hex::encode(unoffered_utxo.script_pubkey.as_bytes()),
+            },
+        ],
+        equal_address: taker_btc.new_address(),
+        change_address: taker_btc.new_address(),
+    };
+    let maker_equal_address = Address::from_str(&fill_resp.equal_address)
+        .expect("parse address")
+        .require_network(Network::Regtest)
+        .expect("regtest");
+    let maker_contrib = MakerContribution {
+        maker_id: "maker-target".to_string(),
+        inputs: fill_resp.inputs.clone(),
+        equal_address: maker_equal_address,
+        licash_address: fill_resp.licash_address().expect("licash addr"),
+        excess_sat: fill_resp.excess_sat,
+        fee_sat: fill_resp.fee_sat,
+    };
+
+    let evil_built = build_changeless_coinjoin(
+        RoundMode::CoinJoin,
+        equal_sat,
+        2_000,
+        &evil_taker_contrib,
+        &[maker_contrib],
+    )
+    .expect("build evil coinjoin");
+
+    let hub_info = taker_licash.wallet.hub_info(HUB_URL).await.expect("hub_info");
+    let locks = hub_info.locks.expect("locks");
+    let (lock, handovers) = taker_licash
+        .wallet
+        .lock_tx(
+            HUB_URL,
+            &evil_built.payees,
+            &evil_built.unsigned_tx_bytes,
+            TxLockTerms {
+                start: None,
+                expiry: Some(locks.height + 30),
+                depth: Some(1),
+            },
+        )
+        .await
+        .expect("lock_tx");
+
+    let reject = maker_service
+        .handle_sign_request(SignRequest {
+            round_id: round_id.clone(),
+            psbt_base64: psbt_to_base64(&evil_built.psbt),
+            tx_handover_hex: hex::encode(handovers[0].to_bytes()),
+            min_depth: 1,
+            expiry: lock.expiry,
+        })
+        .await
+        .expect_err("Maker MUST reject PSBT spending an unoffered Maker UTXO");
+
+    assert_eq!(reject.status, 400);
+    assert!(
+        reject.message.contains("unoffered maker input"),
+        "unexpected rejection message: {}",
+        reject.message
+    );
+    // Rejection must have happened BEFORE accepting the tx-lock!
+    assert!(
+        maker_licash
+            .wallet
+            .owed_tx_locks()
+            .expect("owed_tx_locks")
+            .is_empty(),
+        "Maker must not accept tx-lock for an evil PSBT"
+    );
+}
+
+/// Regression test: concurrent `sign` and `abort` calls for the same `round_id` cannot race.
+#[tokio::test]
+async fn concurrent_sign_and_abort_requests_cannot_race() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    let taker_utxo = sim.fund(&taker_btc, 5_500_000).expect("fund taker");
+    let maker = spawn_maker(&hub, &sim, 152, default_maker_config("maker-race"), 5_060_000).await;
+
+    let taker_licash = create_licash_wallet(&hub, 151, None).await;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), 500_000);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let equal_sat = 5_000_000u64;
+    let round_id = "round-concurrent-race".to_string();
+    let sk_taker = taker_btc
+        .secret_key_for_outpoint(taker_utxo.outpoint)
+        .await
+        .expect("sk lookup")
+        .expect("sk present");
+    let podle = PodleProof::create(&sk_taker, taker_utxo.outpoint, &round_id).expect("podle");
+
+    let fill_resp = maker
+        .service
+        .handle_fill_request(FillRequest {
+            round_id: round_id.clone(),
+            mode: RoundMode::CoinJoin,
+            hub: HUB_URL.to_string(),
+            equal_sat,
+            podle: Some(podle),
+        })
+        .await
+        .expect("fill");
+
+    let taker_contrib = TakerContribution {
+        inputs: vec![UtxoRef {
+            txid: taker_utxo.outpoint.txid.to_string(),
+            vout: taker_utxo.outpoint.vout,
+            amount_sat: taker_utxo.amount_sat,
+            script_pubkey_hex: hex::encode(taker_utxo.script_pubkey.as_bytes()),
+        }],
+        equal_address: taker_btc.new_address(),
+        change_address: taker_btc.new_address(),
+    };
+    let maker_equal_address = Address::from_str(&fill_resp.equal_address)
+        .expect("parse address")
+        .require_network(Network::Regtest)
+        .expect("regtest");
+    let maker_contrib = MakerContribution {
+        maker_id: "maker-race".to_string(),
+        inputs: fill_resp.inputs.clone(),
+        equal_address: maker_equal_address,
+        licash_address: fill_resp.licash_address().expect("licash addr"),
+        excess_sat: fill_resp.excess_sat,
+        fee_sat: fill_resp.fee_sat,
+    };
+
+    let built = build_changeless_coinjoin(
+        RoundMode::CoinJoin,
+        equal_sat,
+        2_000,
+        &taker_contrib,
+        &[maker_contrib],
+    )
+    .expect("build coinjoin");
+
+    let hub_info = taker_licash.wallet.hub_info(HUB_URL).await.expect("hub_info");
+    let locks = hub_info.locks.expect("locks");
+    let (lock, handovers) = taker_licash
+        .wallet
+        .lock_tx(
+            HUB_URL,
+            &built.payees,
+            &built.unsigned_tx_bytes,
+            TxLockTerms {
+                start: None,
+                expiry: Some(locks.height + 30),
+                depth: Some(1),
+            },
+        )
+        .await
+        .expect("lock_tx");
+
+    let sign_req = SignRequest {
+        round_id: round_id.clone(),
+        psbt_base64: psbt_to_base64(&built.psbt),
+        tx_handover_hex: hex::encode(handovers[0].to_bytes()),
+        min_depth: 1,
+        expiry: lock.expiry,
+    };
+    let abort_req = AbortRequest {
+        round_id: round_id.clone(),
+        abort_token: fill_resp.abort_token.clone(),
+        reason: "concurrent race abort".to_string(),
+    };
+
+    let s1 = maker.service.clone();
+    let s2 = maker.service.clone();
+    let s3 = maker.service.clone();
+    let (res1, res2, abort_res) = tokio::join!(
+        s1.handle_sign_request(sign_req.clone()),
+        s2.handle_sign_request(sign_req),
+        async move { s3.handle_abort_request(abort_req) }
+    );
+
+    let ok_count = usize::from(res1.is_ok()) + usize::from(res2.is_ok());
+    let conflict_count = usize::from(matches!(&res1, Err(e) if e.status == 409))
+        + usize::from(matches!(&res2, Err(e) if e.status == 409));
+    assert_eq!(ok_count, 1, "exactly one sign request must succeed");
+    assert_eq!(conflict_count, 1, "duplicate sign must return 409 Conflict");
+
+    let abort_err = abort_res.expect_err("concurrent abort during/after sign must be rejected");
+    assert_eq!(abort_err.status, 409);
+}
+
+/// Verifies that an injected [`HeadroomProvider`] dynamically governs Maker offer capacity and
+/// fill admission (the drop-in seam for `licash-contracts`).
+#[tokio::test]
+async fn custom_headroom_provider_overrides_static_cap() {
+    struct DynamicContractHeadroom(Arc<AtomicU64>);
+
+    impl HeadroomProvider for DynamicContractHeadroom {
+        fn available_headroom_sat(&self, ctx: &HeadroomContext<'_>) -> u64 {
+            self.0
+                .load(Ordering::Relaxed)
+                .saturating_sub(ctx.reserved_unsigned_sat)
+        }
+    }
+
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let maker_btc = Arc::new(sim.new_wallet("maker-dynamic"));
+    sim.fund(&maker_btc, 5_040_000).expect("fund maker");
+    hub.sync_from_sim(&sim);
+
+    let maker_licash = create_licash_wallet(&hub, 161, Some(&sim)).await;
+    let mut cfg = default_maker_config("maker-dynamic");
+    cfg.require_podle = false;
+    cfg.max_ecash_change_sat = 1_000_000;
+
+    let live_cap = Arc::new(AtomicU64::new(10_000));
+    let maker = MakerService::open_with_headroom(
+        maker_licash.wallet.clone(),
+        maker_btc,
+        cfg,
+        Arc::new(DynamicContractHeadroom(live_cap.clone())),
+    )
+    .expect("open_with_headroom");
+
+    // At 10_000 sat live capacity, excess (40_000) + fee (3_000) = 43_000 must be rejected.
+    assert_eq!(maker.offer().max_ecash_change_sat, 10_000);
+    let err = maker
+        .handle_fill_request(FillRequest {
+            round_id: "r-low-cap".to_string(),
+            mode: RoundMode::CoinJoin,
+            hub: HUB_URL.to_string(),
+            equal_sat: 5_000_000,
+            podle: None,
+        })
+        .await
+        .expect_err("must reject when dynamic provider reports 10_000 sat");
+    assert_eq!(err.status, 422);
+
+    // Raise dynamic contract headroom to 60_000 sat -> fill succeeds and reserves 43_000 sat.
+    live_cap.store(60_000, Ordering::Relaxed);
+    assert_eq!(maker.offer().max_ecash_change_sat, 60_000);
+    let fill = maker
+        .handle_fill_request(FillRequest {
+            round_id: "r-high-cap".to_string(),
+            mode: RoundMode::CoinJoin,
+            hub: HUB_URL.to_string(),
+            equal_sat: 5_000_000,
+            podle: None,
+        })
+        .await
+        .expect("fill must succeed once dynamic provider allows 60_000 sat");
+    assert_eq!(maker.available_headroom_sat(), 60_000 - fill.total_payout_sat());
 }

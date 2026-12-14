@@ -12,8 +12,7 @@ use bitcoin::hashes::Hash as _;
 use bitcoin::{Address, Txid};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use licash_api::Settled;
-use licash_transport::Http;
-use licash_wallet::{LockState, Transport};
+use licash_wallet::LockState;
 use nostr::prelude::{PublicKey, ToBech32};
 use serde::Serialize;
 use zerochange_btc::CoreRpcBackend;
@@ -22,8 +21,8 @@ use zerochange_cli::{
     parse_socks5_addr, wire_chain_checkpoints,
 };
 use zerochange_core::{
-    build_nostr_client, discover_makers, CoinJoinOutcome, NostrTakerConfig, TakerClient,
-    TakerConfig,
+    build_nostr_client, CoinJoinOutcome, HttpTransport, MakerTransport, NostrTransport,
+    RoundConfig, TakerClient, DEFAULT_HTTP_TIMEOUT,
 };
 use zerochange_proto::{MakerOffer, RoundMode};
 
@@ -453,36 +452,21 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
 
     let mut http_fetched = Vec::new();
     if !makers.is_empty() {
-        let http =
-            Http::new(args.proxy.as_deref()).context("failed to initialize HTTP transport")?;
-        for base in &makers {
-            let endpoint = format!("{base}/v1/offer");
-            match http.request(&endpoint, None).await {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    match serde_json::from_slice::<MakerOffer>(&resp.body) {
-                        Ok(offer) => http_fetched.push(OfferEntry {
-                            url: Some(base.clone()),
-                            npub: None,
-                            pubkey: None,
-                            created_at: None,
-                            offer,
-                        }),
-                        Err(err) => {
-                            tracing::warn!(url = %base, %err, "failed to decode maker offer JSON");
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    tracing::warn!(
-                        url = %base,
-                        status = resp.status,
-                        "maker /v1/offer returned non-2xx status"
-                    );
-                }
-                Err(err) => {
-                    tracing::warn!(url = %base, %err, "failed to reach maker /v1/offer");
-                }
-            }
+        let http_transport =
+            HttpTransport::new(makers, args.proxy.as_deref(), DEFAULT_HTTP_TIMEOUT)
+                .context("failed to initialize HTTP Maker transport")?;
+        let discovered = http_transport
+            .discover_offers(args.hub.as_deref(), args.network.as_deref())
+            .await
+            .context("failed to fetch HTTP Maker offers")?;
+        for entry in discovered {
+            http_fetched.push(OfferEntry {
+                url: Some(entry.peer),
+                npub: None,
+                pubkey: None,
+                created_at: entry.created_at,
+                offer: entry.offer,
+            });
         }
     }
 
@@ -500,24 +484,26 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
         let client = build_nostr_client(None, &relays, socks5_proxy, Duration::from_secs(10))
             .await
             .context("failed to connect to Nostr relays")?;
-        let discovered_res = discover_makers(
-            &client,
-            args.hub.as_deref(),
-            args.network.as_deref(),
+        let nostr_transport = NostrTransport::new(
+            client.clone(),
+            Vec::new(),
             Duration::from_secs(args.discovery_timeout_secs),
-        )
-        .await;
+            DEFAULT_HTTP_TIMEOUT,
+        );
+        let discovered_res = nostr_transport
+            .discover_offers(args.hub.as_deref(), args.network.as_deref())
+            .await;
         client.shutdown().await;
         let discovered = discovered_res.context("failed to discover Makers over Nostr")?;
 
         for m in discovered {
-            let pubkey_hex = m.pubkey.to_hex();
-            let npub = m.pubkey.to_bech32().unwrap_or_else(|_| pubkey_hex.clone());
+            let pubkey_hex = m.peer.to_hex();
+            let npub = m.peer.to_bech32().unwrap_or_else(|_| pubkey_hex.clone());
             nostr_fetched.push(OfferEntry {
                 url: None,
                 npub: Some(npub),
                 pubkey: Some(pubkey_hex),
-                created_at: Some(m.created_at),
+                created_at: m.created_at,
                 offer: m.offer,
             });
         }
@@ -654,7 +640,20 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     );
     let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
 
-    let taker = TakerClient::new(wallet, btc).context("failed to initialize TakerClient")?;
+    let taker = TakerClient::new(wallet, btc);
+    let round_cfg = RoundConfig {
+        hub_url: args.hub.clone(),
+        mode: args.mode.into(),
+        equal_sat: args.equal_sat,
+        miner_fee_sat: args.miner_fee_sat,
+        conflict_fee_sat: args.conflict_fee_sat,
+        min_makers: args.min_makers,
+        lock_expiry_blocks: args.lock_expiry_blocks,
+        min_depth: args.min_depth,
+        min_confirmations: args.min_confirmations,
+        recipient_address,
+        skip_broadcast_for_test: false,
+    };
 
     let outcome = match transport {
         CoinjoinTransport::Http { maker_urls } => {
@@ -667,21 +666,13 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
                 equal_sat = args.equal_sat,
                 "starting ZeroChange round"
             );
-            let config = TakerConfig {
-                hub_url: args.hub,
-                mode: args.mode.into(),
-                equal_sat: args.equal_sat,
-                miner_fee_sat: args.miner_fee_sat,
-                conflict_fee_sat: args.conflict_fee_sat,
+            let http_transport = HttpTransport::new(
                 maker_urls,
-                min_makers: args.min_makers,
-                lock_expiry_blocks: args.lock_expiry_blocks,
-                min_depth: args.min_depth,
-                min_confirmations: args.min_confirmations,
-                recipient_address,
-                skip_broadcast_for_test: false,
-            };
-            taker.run_round(&config).await?
+                args.proxy.as_deref(),
+                Duration::from_secs(args.rpc_timeout_secs.max(1)),
+            )
+            .context("failed to initialize HTTP Maker transport")?;
+            taker.run_round(&http_transport, &round_cfg).await?
         }
         CoinjoinTransport::Nostr {
             relays,
@@ -701,23 +692,13 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
                 build_nostr_client(None, &relays, nostr_socks5_proxy, Duration::from_secs(10))
                     .await
                     .context("failed to connect to Nostr relays")?;
-            let nostr_cfg = NostrTakerConfig {
-                hub_url: args.hub,
-                mode: args.mode.into(),
-                equal_sat: args.equal_sat,
-                miner_fee_sat: args.miner_fee_sat,
-                conflict_fee_sat: args.conflict_fee_sat,
+            let nostr_transport = NostrTransport::new(
+                client.clone(),
                 maker_pubkeys,
-                min_makers: args.min_makers,
-                lock_expiry_blocks: args.lock_expiry_blocks,
-                min_depth: args.min_depth,
-                min_confirmations: args.min_confirmations,
-                recipient_address,
-                discovery_timeout: Duration::from_secs(args.discovery_timeout_secs),
-                rpc_timeout: Duration::from_secs(args.rpc_timeout_secs),
-                skip_broadcast_for_test: false,
-            };
-            let outcome_res = taker.run_round_nostr(&client, &nostr_cfg).await;
+                Duration::from_secs(args.discovery_timeout_secs),
+                Duration::from_secs(args.rpc_timeout_secs),
+            );
+            let outcome_res = taker.run_round(&nostr_transport, &round_cfg).await;
             client.shutdown().await;
             outcome_res?
         }

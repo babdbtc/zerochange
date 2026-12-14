@@ -1,5 +1,6 @@
-//! Bitcoin Core JSON-RPC backend implementing [`BitcoinBackend`].
+//! Bitcoin Core JSON-RPC backend implementing [`ChainSource`] and [`BitcoinWallet`].
 
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -18,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::{BitcoinBackend, BtcError, ChainTip, WalletUtxo};
+use crate::{BitcoinWallet, BtcError, ChainSource, ChainTip, WalletUtxo};
 
 /// Parsed components of a Bitcoin Core RPC URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -435,7 +436,12 @@ impl CoreRpcBackend {
         }
     }
 
-    async fn sign_psbt_impl(&self, psbt: &Psbt) -> Result<Psbt, BtcError> {
+    async fn sign_psbt_inputs_impl(
+        &self,
+        psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
+    ) -> Result<Psbt, BtcError> {
+        let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
         let psbt_b64 = BASE64_STANDARD.encode(psbt.serialize());
         // Pass finalize=false so partial_sigs remain intact for multi-party PSBTs.
         let processed: RpcWalletProcessPsbt = self
@@ -445,7 +451,34 @@ impl CoreRpcBackend {
             )
             .await?;
         let raw = BASE64_STANDARD.decode(&processed.psbt)?;
-        Psbt::deserialize(&raw).map_err(|e| BtcError::Psbt(e.to_string()))
+        let signed = Psbt::deserialize(&raw).map_err(|e| BtcError::Psbt(e.to_string()))?;
+
+        if signed.unsigned_tx != psbt.unsigned_tx || signed.inputs.len() != psbt.inputs.len() {
+            return Err(BtcError::Psbt(
+                "walletprocesspsbt returned a PSBT with mismatched unsigned transaction".into(),
+            ));
+        }
+
+        // Defense-in-depth: refuse to return any PSBT where Bitcoin Core added a signature
+        // to an input outside the explicit `inputs_to_sign` allowlist.
+        for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+            if allowed.contains(&txin.previous_output) {
+                continue;
+            }
+            let before = &psbt.inputs[idx];
+            let after = &signed.inputs[idx];
+            if after.partial_sigs != before.partial_sigs
+                || after.final_script_witness != before.final_script_witness
+                || after.final_script_sig != before.final_script_sig
+            {
+                return Err(BtcError::Signing(format!(
+                    "refusing to return signature for unapproved wallet input {}",
+                    txin.previous_output
+                )));
+            }
+        }
+
+        Ok(signed)
     }
 
     async fn broadcast_impl(&self, tx: &Transaction) -> Result<Txid, BtcError> {
@@ -510,7 +543,7 @@ impl CoreRpcBackend {
     }
 }
 
-impl BitcoinBackend for CoreRpcBackend {
+impl ChainSource for CoreRpcBackend {
     fn network(&self) -> Network {
         self.network
     }
@@ -519,30 +552,11 @@ impl BitcoinBackend for CoreRpcBackend {
         Box::pin(self.tip_impl())
     }
 
-    fn list_unspent(
-        &self,
-        min_conf: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<WalletUtxo>, BtcError>> + Send + '_>> {
-        Box::pin(self.list_unspent_impl(min_conf))
-    }
-
-    fn fresh_address(&self) -> Pin<Box<dyn Future<Output = Result<Address, BtcError>> + Send + '_>> {
-        Box::pin(self.fresh_address_impl())
-    }
-
     fn get_txout(
         &self,
         outpoint: OutPoint,
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
         Box::pin(self.get_txout_impl(outpoint))
-    }
-
-    fn sign_psbt(
-        &self,
-        psbt: &Psbt,
-    ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
-        let psbt = psbt.clone();
-        Box::pin(async move { self.sign_psbt_impl(&psbt).await })
     }
 
     fn broadcast(
@@ -558,6 +572,29 @@ impl BitcoinBackend for CoreRpcBackend {
         height: u32,
     ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
         Box::pin(self.checkpoint_impl(height))
+    }
+}
+
+impl BitcoinWallet for CoreRpcBackend {
+    fn list_unspent(
+        &self,
+        min_conf: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WalletUtxo>, BtcError>> + Send + '_>> {
+        Box::pin(self.list_unspent_impl(min_conf))
+    }
+
+    fn fresh_address(&self) -> Pin<Box<dyn Future<Output = Result<Address, BtcError>> + Send + '_>> {
+        Box::pin(self.fresh_address_impl())
+    }
+
+    fn sign_psbt_inputs(
+        &self,
+        psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
+    ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
+        let psbt = psbt.clone();
+        let allowed = inputs_to_sign.to_vec();
+        Box::pin(async move { self.sign_psbt_inputs_impl(&psbt, &allowed).await })
     }
 
     fn secret_key_for_outpoint(
@@ -903,7 +940,7 @@ mod tests {
             output: vec![],
         };
         let psbt = Psbt::from_unsigned_tx(empty_tx.clone()).unwrap();
-        let processed = rpc.sign_psbt(&psbt).await.unwrap();
+        let processed = rpc.sign_psbt_inputs(&psbt, &[]).await.unwrap();
         assert_eq!(processed.serialize(), psbt.serialize());
 
         // Verify JSON-RPC error decoding from HTTP 500 body.

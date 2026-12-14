@@ -1,9 +1,8 @@
-//! ZeroChange Taker CoinJoin / PayJoin orchestrator over LiCash `tx-lock`s.
+//! Transport-agnostic ZeroChange Taker CoinJoin / PayJoin orchestrator over LiCash `tx-lock`s.
 
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bitcoin::{Address, OutPoint, Psbt, Transaction, Txid};
 use licash_wallet::{Transport, TxLockTerms, Wallet};
@@ -17,17 +16,17 @@ use zerochange_proto::{
     TakerContribution, UtxoRef, DUST_LIMIT_SAT, MAX_MAKERS_PER_ROUND,
 };
 
+use crate::transport::{MakerTransport, PeerOffer, RoundSession};
 use crate::CoreError;
 
-/// Configuration for executing a single ZeroChange round as Taker.
+/// Transport-agnostic configuration for executing a single ZeroChange round as Taker.
 #[derive(Debug, Clone)]
-pub struct TakerConfig {
+pub struct RoundConfig {
     pub hub_url: String,
     pub mode: RoundMode,
     pub equal_sat: u64,
     pub miner_fee_sat: u64,
     pub conflict_fee_sat: u64,
-    pub maker_urls: Vec<String>,
     pub min_makers: usize,
     pub lock_expiry_blocks: u32,
     pub min_depth: u32,
@@ -65,50 +64,25 @@ pub enum CoinJoinOutcome {
 
 /// ZeroChange Taker orchestrator client.
 pub struct TakerClient<T: Transport, B: BitcoinBackend> {
-    pub(crate) wallet: Arc<Wallet<T>>,
-    pub(crate) btc: Arc<B>,
-    http: reqwest::Client,
+    wallet: Arc<Wallet<T>>,
+    btc: Arc<B>,
 }
 
 impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
     /// Creates a new [`TakerClient`] backed by a LiCash [`Wallet`] and [`BitcoinBackend`].
-    pub fn new(wallet: Arc<Wallet<T>>, btc: Arc<B>) -> Result<Self, CoreError> {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        Ok(Self { wallet, btc, http })
+    pub fn new(wallet: Arc<Wallet<T>>, btc: Arc<B>) -> Self {
+        Self { wallet, btc }
     }
 
-    /// Queries `GET /v1/offer` on each Maker URL, returning all reachable valid offers.
-    pub async fn fetch_offers(&self, urls: &[String]) -> Vec<(String, MakerOffer)> {
-        let mut offers = Vec::new();
-        for raw_url in urls {
-            let base = raw_url.trim_end_matches('/').to_string();
-            let endpoint = format!("{base}/v1/offer");
-            match self.http.get(&endpoint).send().await {
-                Ok(resp) if resp.status().is_success() => match resp.json::<MakerOffer>().await {
-                    Ok(offer) => offers.push((base, offer)),
-                    Err(err) => {
-                        tracing::warn!(url = %base, %err, "failed to parse maker offer JSON");
-                    }
-                },
-                Ok(resp) => {
-                    tracing::warn!(url = %base, status = %resp.status(), "maker offer endpoint returned non-2xx");
-                }
-                Err(err) => {
-                    tracing::warn!(url = %base, %err, "failed to fetch maker offer");
-                }
-            }
-        }
-        offers
-    }
-
-    /// Executes a complete ZeroChange round (CoinJoin or PayJoin) from offer discovery through
-    /// LiCash `tx-lock` funding, Maker signing, and Bitcoin broadcast (or conflict refund).
-    pub async fn run_round(&self, config: &TakerConfig) -> Result<CoinJoinOutcome, CoreError> {
+    /// Executes a complete ZeroChange round (CoinJoin or PayJoin) over any [`MakerTransport`]
+    /// (HTTP or Nostr NIP-17): discovers Maker offers, generates PoDLE if supported, fills
+    /// concurrently, funds the LiCash `tx-lock`, collects signatures concurrently, and
+    /// broadcasts the final transaction (or a conflict refund transaction on post-lock failure).
+    pub async fn run_round<MT: MakerTransport>(
+        &self,
+        transport: &MT,
+        config: &RoundConfig,
+    ) -> Result<CoinJoinOutcome, CoreError> {
         if config.equal_sat < DUST_LIMIT_SAT {
             return Err(CoreError::Validation(format!(
                 "equal_sat ({}) is below dust limit ({DUST_LIMIT_SAT})",
@@ -123,26 +97,45 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         }
 
         let round_id = Uuid::new_v4().to_string();
-        let target_hub = config.hub_url.trim_end_matches('/');
+        let session = Arc::new(transport.start_session().await?);
+        let outcome = self
+            .run_round_with_session(transport, &session, config, &round_id)
+            .await;
+        session.close().await;
+        outcome
+    }
 
-        // 1. Discover and filter compatible Maker offers, sorted by fee ascending.
-        let mut compatible: Vec<(String, MakerOffer)> = self
-            .fetch_offers(&config.maker_urls)
-            .await
+    async fn run_round_with_session<MT: MakerTransport>(
+        &self,
+        transport: &MT,
+        session: &Arc<MT::Session>,
+        config: &RoundConfig,
+        round_id: &str,
+    ) -> Result<CoinJoinOutcome, CoreError> {
+        let target_hub = config.hub_url.trim_end_matches('/');
+        let network_name = self.wallet.network().name();
+
+        // 1. Discover and filter compatible Maker offers, sorted deterministically by fee ascending.
+        let mut compatible: Vec<PeerOffer<MT::Peer>> = transport
+            .discover_offers(Some(&config.hub_url), Some(network_name))
+            .await?
             .into_iter()
-            .filter(|(_, offer)| {
-                offer.hub.trim_end_matches('/') == target_hub
-                    && offer.modes.contains(&config.mode)
-                    && config.equal_sat >= offer.min_equal_sat
-                    && config.equal_sat <= offer.max_equal_sat
-                    && offer.max_ecash_change_sat > 0
+            .filter(|entry| {
+                entry.offer.hub.trim_end_matches('/') == target_hub
+                    && entry.offer.network.eq_ignore_ascii_case(network_name)
+                    && entry.offer.modes.contains(&config.mode)
+                    && config.equal_sat >= entry.offer.min_equal_sat
+                    && config.equal_sat <= entry.offer.max_equal_sat
+                    && entry.offer.max_ecash_change_sat > 0
             })
             .collect();
 
         compatible.sort_by(|a, b| {
-            a.1.fee_for(config.equal_sat)
-                .cmp(&b.1.fee_for(config.equal_sat))
-                .then_with(|| a.1.maker_id.cmp(&b.1.maker_id))
+            a.offer
+                .fee_for(config.equal_sat)
+                .cmp(&b.offer.fee_for(config.equal_sat))
+                .then_with(|| a.offer.maker_id.cmp(&b.offer.maker_id))
+                .then_with(|| a.peer.cmp(&b.peer))
         });
 
         if compatible.len() < config.min_makers {
@@ -177,15 +170,15 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             })?;
         let first_utxo = utxos.remove(first_idx);
 
-        // 3. Create anti-snooping PoDLE proof if the Bitcoin backend can export the UTXO secret key;
+        // 3. Create anti-snooping PoDLE proof if the Bitcoin wallet can export the UTXO secret key;
         //    otherwise restrict compatible makers to those advertising `require_podle == false`.
         let podle = match self.btc.secret_key_for_outpoint(first_utxo.outpoint).await? {
-            Some(sk) => Some(PodleProof::create(&sk, first_utxo.outpoint, &round_id)?),
+            Some(sk) => Some(PodleProof::create(&sk, first_utxo.outpoint, round_id)?),
             None => {
-                compatible.retain(|(_, offer)| !offer.require_podle);
+                compatible.retain(|entry| !entry.offer.require_podle);
                 if compatible.len() < config.min_makers {
                     return Err(CoreError::Validation(format!(
-                        "Bitcoin backend cannot export secret keys for PoDLE (outpoint {}), and only {} of {} required compatible makers accept --no-podle",
+                        "Bitcoin wallet cannot export secret keys for PoDLE (outpoint {}), and only {} of {} required compatible makers accept --no-podle",
                         first_utxo.outpoint,
                         compatible.len(),
                         config.min_makers
@@ -195,56 +188,107 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             }
         };
 
-        // 4. Send POST /v1/fill to chosen Makers.
+        // 4. Send Fill requests concurrently to chosen Makers.
         let network = self.btc.network();
+        let candidates: Vec<PeerOffer<MT::Peer>> = compatible
+            .into_iter()
+            .take(MAX_MAKERS_PER_ROUND)
+            .collect();
         let fill_req = FillRequest {
-            round_id: round_id.clone(),
+            round_id: round_id.to_string(),
             mode: config.mode,
             hub: config.hub_url.clone(),
             equal_sat: config.equal_sat,
             podle,
         };
 
-        let mut filled: Vec<(String, MakerContribution, String)> = Vec::new();
-        for (url, offer) in compatible.into_iter().take(MAX_MAKERS_PER_ROUND) {
-            match self.request_fill(&url, &fill_req).await {
-                Ok(resp) => {
+        let mut fill_join_set = JoinSet::new();
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let session = Arc::clone(session);
+            let peer = candidate.peer.clone();
+            let req = fill_req.clone();
+            fill_join_set.spawn(async move {
+                let res = session.fill(&peer, &req).await;
+                (idx, res)
+            });
+        }
+
+        let mut valid_fills: Vec<(usize, MT::Peer, MakerContribution, String)> = Vec::new();
+        let mut extra_aborts: Vec<(MT::Peer, String)> = Vec::new();
+
+        while let Some(joined) = fill_join_set.join_next().await {
+            match joined {
+                Ok((idx, Ok(resp))) => {
+                    let candidate = &candidates[idx];
+                    let peer_label = candidate.peer.to_string();
                     let abort_token = resp.abort_token.clone();
                     match validate_fill_response(
-                        &url,
-                        &round_id,
+                        &peer_label,
+                        round_id,
                         config.equal_sat,
-                        &offer,
+                        &candidate.offer,
                         resp,
                         network,
                     ) {
                         Ok(contrib) => {
-                            filled.push((url, contrib, abort_token));
-                            if config.mode == RoundMode::PayJoin && filled.len() >= config.min_makers {
-                                break;
-                            }
+                            valid_fills.push((idx, candidate.peer.clone(), contrib, abort_token));
                         }
                         Err(err) => {
-                            tracing::warn!(maker = %url, %err, "rejecting invalid maker fill response");
-                            let target = [(url, abort_token)];
-                            self.abort_makers(&target, &round_id, "invalid fill response")
-                                .await;
+                            tracing::warn!(
+                                maker = %peer_label,
+                                %err,
+                                "rejecting invalid maker fill response"
+                            );
+                            extra_aborts.push((candidate.peer.clone(), abort_token));
                         }
                     }
                 }
-                Err(err) => {
-                    tracing::warn!(maker = %url, %err, "maker fill request failed");
+                Ok((idx, Err(err))) => {
+                    tracing::warn!(
+                        maker = %candidates[idx].peer,
+                        %err,
+                        "maker fill request failed"
+                    );
+                }
+                Err(join_err) => {
+                    tracing::warn!(%join_err, "maker fill task failed");
                 }
             }
         }
 
-        let filled_abort_targets: Vec<(String, String)> = filled
-            .iter()
-            .map(|(u, _, tok)| (u.clone(), tok.clone()))
+        if !extra_aborts.is_empty() {
+            abort_makers(session, &extra_aborts, round_id, "invalid fill response").await;
+        }
+
+        // Restore deterministic fee-ascending order.
+        valid_fills.sort_by_key(|(idx, _, _, _)| *idx);
+
+        // Keep PayJoin strictly bounded to `min_makers`, aborting any surplus fills.
+        if config.mode == RoundMode::PayJoin && valid_fills.len() > config.min_makers {
+            let surplus: Vec<(MT::Peer, String)> = valid_fills
+                .drain(config.min_makers..)
+                .map(|(_, peer, _, tok)| (peer, tok))
+                .collect();
+            abort_makers(session, &surplus, round_id, "surplus payjoin fill").await;
+        }
+
+        let filled: Vec<(MT::Peer, MakerContribution, String)> = valid_fills
+            .into_iter()
+            .map(|(_, peer, contrib, tok)| (peer, contrib, tok))
             .collect();
+        let filled_abort_targets: Vec<(MT::Peer, String)> = filled
+            .iter()
+            .map(|(peer, _, tok)| (peer.clone(), tok.clone()))
+            .collect();
+
         if filled.len() < config.min_makers {
-            self.abort_makers(&filled_abort_targets, &round_id, "insufficient makers filled")
-                .await;
+            abort_makers(
+                session,
+                &filled_abort_targets,
+                round_id,
+                "insufficient makers filled",
+            )
+            .await;
             return Err(CoreError::InsufficientMakers {
                 found: filled.len(),
                 required: config.min_makers,
@@ -272,9 +316,10 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         }
 
         if sum_taker_in.saturating_add(sum_excess) < required_taker_side {
-            self.abort_makers(
+            abort_makers(
+                session,
                 &filled_abort_targets,
-                &round_id,
+                round_id,
                 "insufficient taker liquidity",
             )
             .await;
@@ -289,7 +334,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             None => match self.btc.fresh_address().await {
                 Ok(addr) => addr,
                 Err(err) => {
-                    self.abort_makers(&filled_abort_targets, &round_id, "taker address error")
+                    abort_makers(session, &filled_abort_targets, round_id, "taker address error")
                         .await;
                     return Err(err.into());
                 }
@@ -298,9 +343,10 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         let taker_change_address = match self.btc.fresh_address().await {
             Ok(addr) => addr,
             Err(err) => {
-                self.abort_makers(
+                abort_makers(
+                    session,
                     &filled_abort_targets,
-                    &round_id,
+                    round_id,
                     "taker change address error",
                 )
                 .await;
@@ -308,6 +354,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             }
         };
 
+        let taker_outpoints: Vec<OutPoint> = selected_taker.iter().map(|u| u.outpoint).collect();
         let taker_inputs: Vec<UtxoRef> = selected_taker.iter().map(wallet_utxo_to_ref).collect();
         let taker_contrib = TakerContribution {
             inputs: taker_inputs.clone(),
@@ -326,9 +373,10 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         ) {
             Ok(b) => b,
             Err(err) => {
-                self.abort_makers(
+                abort_makers(
+                    session,
                     &filled_abort_targets,
-                    &round_id,
+                    round_id,
                     "failed to build coinjoin PSBT",
                 )
                 .await;
@@ -340,15 +388,21 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         let hub_info = match self.wallet.hub_info(&config.hub_url).await {
             Ok(info) => info,
             Err(err) => {
-                self.abort_makers(&filled_abort_targets, &round_id, "hub info unavailable")
-                    .await;
+                abort_makers(
+                    session,
+                    &filled_abort_targets,
+                    round_id,
+                    "hub info unavailable",
+                )
+                .await;
                 return Err(err.into());
             }
         };
         let Some(locks) = hub_info.locks.as_ref() else {
-            self.abort_makers(
+            abort_makers(
+                session,
                 &filled_abort_targets,
-                &round_id,
+                round_id,
                 "hub does not support locks",
             )
             .await;
@@ -373,9 +427,10 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         {
             Ok(res) => res,
             Err(err) => {
-                self.abort_makers(
+                abort_makers(
+                    session,
                     &filled_abort_targets,
-                    &round_id,
+                    round_id,
                     "failed to create licash tx-lock",
                 )
                 .await;
@@ -391,8 +446,9 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             );
             return self
                 .abort_with_conflict(
+                    session,
                     &filled_abort_targets,
-                    &round_id,
+                    round_id,
                     &lock.id,
                     &taker_inputs[0],
                     &taker_change_address,
@@ -413,19 +469,19 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             .map(|(idx, txin)| (txin.previous_output, idx))
             .collect();
 
-        let mut join_set = JoinSet::new();
-        for (idx, ((url, _, _), handover)) in filled.iter().zip(&handovers).enumerate() {
-            let http = self.http.clone();
-            let url = url.clone();
+        let mut sign_join_set = JoinSet::new();
+        for (idx, ((peer, _, _), handover)) in filled.iter().zip(&handovers).enumerate() {
+            let session = Arc::clone(session);
+            let peer = peer.clone();
             let sign_req = SignRequest {
-                round_id: round_id.clone(),
+                round_id: round_id.to_string(),
                 psbt_base64: psbt_b64.clone(),
                 tx_handover_hex: hex::encode(handover.to_bytes()),
                 min_depth: depth,
                 expiry: lock.expiry,
             };
-            join_set.spawn(async move {
-                let res = request_sign_http(&http, &url, &sign_req).await;
+            sign_join_set.spawn(async move {
+                let res = session.sign(&peer, &sign_req).await;
                 (idx, res)
             });
         }
@@ -433,13 +489,14 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         let mut maker_partials_indexed: Vec<Option<Psbt>> = vec![None; filled.len()];
         let mut first_sign_failure: Option<String> = None;
 
-        while let Some(joined) = join_set.join_next().await {
+        while let Some(joined) = sign_join_set.join_next().await {
             match joined {
                 Ok((idx, Ok(resp))) => {
-                    let (url, contrib, _) = &filled[idx];
+                    let (peer, contrib, _) = &filled[idx];
+                    let peer_label = peer.to_string();
                     match validate_sign_response(
-                        url,
-                        &round_id,
+                        &peer_label,
+                        round_id,
                         &built.psbt,
                         &input_index_by_outpoint,
                         contrib,
@@ -450,7 +507,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                         }
                         Err(err) => {
                             let reason = format!(
-                                "maker '{}' ({url}) returned invalid partial PSBT: {err}",
+                                "maker '{}' ({peer_label}) returned invalid partial PSBT: {err}",
                                 contrib.maker_id
                             );
                             if first_sign_failure.is_none() {
@@ -460,9 +517,11 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                     }
                 }
                 Ok((idx, Err(err))) => {
-                    let (url, contrib, _) = &filled[idx];
-                    let reason =
-                        format!("maker '{}' ({url}) failed to sign: {err}", contrib.maker_id);
+                    let (peer, contrib, _) = &filled[idx];
+                    let reason = format!(
+                        "maker '{}' ({peer}) failed to sign: {err}",
+                        contrib.maker_id
+                    );
                     if first_sign_failure.is_none() {
                         first_sign_failure = Some(reason);
                     }
@@ -480,8 +539,9 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             tracing::warn!(%round_id, %reason, "aborting round with conflict tx");
             return self
                 .abort_with_conflict(
+                    session,
                     &filled_abort_targets,
-                    &round_id,
+                    round_id,
                     &lock.id,
                     &taker_inputs[0],
                     &taker_change_address,
@@ -496,7 +556,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         // 9. Optional withholding test hook (for expiry default-pay testing).
         if config.skip_broadcast_for_test {
             return Ok(CoinJoinOutcome::WithheldForTest {
-                round_id,
+                round_id: round_id.to_string(),
                 txid: built.txid,
                 lock_id: lock.id,
                 expiry: lock.expiry,
@@ -506,15 +566,20 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
 
         // 10. Sign Taker inputs, merge + finalize all partial PSBTs, and broadcast final tx.
         //     Any post-lock error MUST broadcast the conflict tx so the tx-lock refunds.
-        let taker_partial = match self.btc.sign_psbt(&built.psbt).await {
+        let taker_partial = match self
+            .btc
+            .sign_psbt_inputs(&built.psbt, &taker_outpoints)
+            .await
+        {
             Ok(partial) => partial,
             Err(err) => {
                 let reason = format!("taker PSBT signing failed: {err}");
                 tracing::warn!(%round_id, %reason, "aborting round with conflict tx");
                 return self
                     .abort_with_conflict(
+                        session,
                         &filled_abort_targets,
-                        &round_id,
+                        round_id,
                         &lock.id,
                         &taker_inputs[0],
                         &taker_change_address,
@@ -536,8 +601,9 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 tracing::warn!(%round_id, %reason, "aborting round with conflict tx");
                 return self
                     .abort_with_conflict(
+                        session,
                         &filled_abort_targets,
-                        &round_id,
+                        round_id,
                         &lock.id,
                         &taker_inputs[0],
                         &taker_change_address,
@@ -555,8 +621,9 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 tracing::warn!(%round_id, %reason, "aborting round with conflict tx");
                 return self
                     .abort_with_conflict(
+                        session,
                         &filled_abort_targets,
-                        &round_id,
+                        round_id,
                         &lock.id,
                         &taker_inputs[0],
                         &taker_change_address,
@@ -583,7 +650,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         );
 
         Ok(CoinJoinOutcome::Broadcast {
-            round_id,
+            round_id: round_id.to_string(),
             txid,
             tx: final_tx,
             lock_id: lock.id,
@@ -593,55 +660,27 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         })
     }
 
-    async fn request_fill(
-        &self,
-        maker_url: &str,
-        req: &FillRequest,
-    ) -> Result<MakerFillResponse, CoreError> {
-        let endpoint = format!("{}/v1/fill", maker_url.trim_end_matches('/'));
-        let resp = self.http.post(&endpoint).json(req).send().await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(CoreError::MakerError {
-                url: maker_url.to_string(),
-                status: Some(status.as_u16()),
-                message: body,
-            });
-        }
-        Ok(resp.json::<MakerFillResponse>().await?)
-    }
-
-    async fn abort_makers(&self, makers: &[(String, String)], round_id: &str, reason: &str) {
-        for (url, abort_token) in makers {
-            let req = AbortRequest {
-                round_id: round_id.to_string(),
-                abort_token: abort_token.clone(),
-                reason: reason.to_string(),
-            };
-            let endpoint = format!("{}/v1/abort", url.trim_end_matches('/'));
-            if let Err(err) = self.http.post(&endpoint).json(&req).send().await {
-                tracing::debug!(maker = %url, %round_id, %err, "best-effort abort request failed");
-            }
-        }
-    }
-
-    pub(crate) async fn broadcast_conflict_tx(
+    async fn broadcast_conflict_tx(
         &self,
         conflict_input: &UtxoRef,
         refund_address: &Address,
         conflict_fee_sat: u64,
     ) -> Result<Txid, CoreError> {
+        let conflict_outpoint = conflict_input.to_outpoint()?;
         let conflict_psbt = build_conflict_tx(conflict_input, refund_address, conflict_fee_sat)?;
-        let signed_conflict = self.btc.sign_psbt(&conflict_psbt).await?;
+        let signed_conflict = self
+            .btc
+            .sign_psbt_inputs(&conflict_psbt, &[conflict_outpoint])
+            .await?;
         let conflict_tx = merge_and_finalize_p2wpkh_psbt(&conflict_psbt, &[signed_conflict])?;
         Ok(self.btc.broadcast(&conflict_tx).await?)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn abort_with_conflict(
+    async fn abort_with_conflict<S: RoundSession + 'static>(
         &self,
-        makers: &[(String, String)],
+        session: &Arc<S>,
+        makers: &[(S::Peer, String)],
         round_id: &str,
         lock_id: &str,
         conflict_input: &UtxoRef,
@@ -649,7 +688,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         conflict_fee_sat: u64,
         reason: String,
     ) -> Result<CoinJoinOutcome, CoreError> {
-        self.abort_makers(makers, round_id, &reason).await;
+        abort_makers(session, makers, round_id, &reason).await;
 
         let conflict_txid = self
             .broadcast_conflict_tx(conflict_input, refund_address, conflict_fee_sat)
@@ -664,26 +703,31 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
     }
 }
 
-async fn request_sign_http(
-    http: &reqwest::Client,
-    maker_url: &str,
-    req: &SignRequest,
-) -> Result<SignResponse, CoreError> {
-    let endpoint = format!("{}/v1/sign", maker_url.trim_end_matches('/'));
-    let resp = http.post(&endpoint).json(req).send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(CoreError::MakerError {
-            url: maker_url.to_string(),
-            status: Some(status.as_u16()),
-            message: body,
+async fn abort_makers<S: RoundSession + 'static>(
+    session: &Arc<S>,
+    makers: &[(S::Peer, String)],
+    round_id: &str,
+    reason: &str,
+) {
+    let mut join_set = JoinSet::new();
+    for (peer, abort_token) in makers {
+        let session = Arc::clone(session);
+        let peer = peer.clone();
+        let req = AbortRequest {
+            round_id: round_id.to_string(),
+            abort_token: abort_token.clone(),
+            reason: reason.to_string(),
+        };
+        join_set.spawn(async move {
+            if let Err(err) = session.abort(&peer, &req).await {
+                tracing::debug!(maker = %peer, round_id = %req.round_id, %err, "best-effort abort request failed");
+            }
         });
     }
-    Ok(resp.json::<SignResponse>().await?)
+    while join_set.join_next().await.is_some() {}
 }
 
-pub(crate) fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
+fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
     UtxoRef {
         txid: utxo.outpoint.txid.to_string(),
         vout: utxo.outpoint.vout,
@@ -692,7 +736,7 @@ pub(crate) fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
     }
 }
 
-pub(crate) fn validate_fill_response(
+fn validate_fill_response(
     url: &str,
     expected_round_id: &str,
     equal_sat: u64,
@@ -766,7 +810,7 @@ pub(crate) fn validate_fill_response(
     })
 }
 
-pub(crate) fn validate_sign_response(
+fn validate_sign_response(
     url: &str,
     expected_round_id: &str,
     base_psbt: &Psbt,

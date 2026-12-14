@@ -1,16 +1,21 @@
 //! ZeroChange Maker daemon and Taker CoinJoin orchestrator over LiCash `tx-lock`s.
 
 pub mod maker;
-pub mod nostr_transport;
 pub mod taker;
+pub mod transport;
 
 use thiserror::Error;
 use zerochange_btc::BtcError;
 use zerochange_proto::ProtoError;
 
-pub use maker::*;
-pub use nostr_transport::*;
-pub use taker::*;
+pub use maker::{HeadroomContext, HeadroomProvider, MakerConfig, MakerReject, MakerService, StaticCapHeadroom};
+pub use taker::{CoinJoinOutcome, RoundConfig, TakerClient};
+pub use transport::http::{maker_router, HttpRoundSession, HttpTransport, DEFAULT_HTTP_TIMEOUT};
+pub use transport::nostr::{
+    build_nostr_client, discover_makers, DiscoveredMaker, NostrMakerNode, NostrRpcRequest,
+    NostrRpcResponse, NostrRpcSession, NostrTransport, NOSTR_MAKER_TAG,
+};
+pub use transport::{MakerTransport, PeerOffer, RoundSession};
 
 /// Unified error type returned by ZeroChange Maker and Taker core operations.
 #[derive(Debug, Error)]

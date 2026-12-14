@@ -1,4 +1,5 @@
-//! In-memory regtest chain simulator and secp256k1 P2WPKH wallet implementing [`BitcoinBackend`].
+//! In-memory regtest chain simulator and secp256k1 P2WPKH wallet implementing
+//! [`ChainSource`] and [`BitcoinWallet`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -19,7 +20,7 @@ use licash::chain::Checkpoint;
 use licash::spend::ChainProfile;
 use rand::RngCore as _;
 
-use crate::{BitcoinBackend, BtcError, ChainTip, WalletUtxo};
+use crate::{BitcoinWallet, BtcError, ChainSource, ChainTip, WalletUtxo};
 
 const REGTEST_BITS: u32 = 0x207f_ffff;
 const BLOCK_INTERVAL_SECS: u32 = 600;
@@ -592,9 +593,18 @@ impl SimWallet {
         (address, compressed_pk)
     }
 
-    /// Synchronously sign all P2WPKH inputs in `psbt` owned by this wallet, inserting real
-    /// BIP143 ECDSA signatures into `psbt.inputs[i].partial_sigs`.
-    pub fn sign_psbt_sync(&self, psbt: &Psbt) -> Result<Psbt, BtcError> {
+    /// Synchronously sign ONLY the P2WPKH inputs in `psbt` owned by this wallet whose
+    /// outpoints appear in `inputs_to_sign`, inserting real BIP143 ECDSA signatures into
+    /// `psbt.inputs[i].partial_sigs`.
+    ///
+    /// Refuses with [`BtcError::Signing`] if `psbt` contains any wallet-owned input outside
+    /// `inputs_to_sign`.
+    pub fn sign_psbt_inputs_sync(
+        &self,
+        psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
+    ) -> Result<Psbt, BtcError> {
+        let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
         let mut signed = psbt.clone();
         if signed.inputs.len() != signed.unsigned_tx.input.len() {
             return Err(BtcError::Psbt(
@@ -631,6 +641,13 @@ impl SimWallet {
             let Some((sk, compressed_pk)) = keys_snapshot.get(&prevout.script_pubkey) else {
                 continue;
             };
+
+            if !allowed.contains(&txin.previous_output) {
+                return Err(BtcError::Signing(format!(
+                    "refusing to sign unapproved wallet input {}",
+                    txin.previous_output
+                )));
+            }
 
             if !prevout.script_pubkey.is_p2wpkh() {
                 return Err(BtcError::Signing(format!(
@@ -689,7 +706,39 @@ fn generate_secret_key() -> SecretKey {
     }
 }
 
-impl BitcoinBackend for SimWallet {
+impl ChainSource for SimChain {
+    fn network(&self) -> Network {
+        SimChain::network(self)
+    }
+
+    fn tip(&self) -> Pin<Box<dyn Future<Output = Result<ChainTip, BtcError>> + Send + '_>> {
+        Box::pin(async move { Ok(SimChain::tip(self)) })
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(async move { Ok(SimChain::get_txout(self, outpoint)) })
+    }
+
+    fn broadcast(
+        &self,
+        tx: &Transaction,
+    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+        let tx = tx.clone();
+        Box::pin(async move { SimChain::broadcast(self, &tx) })
+    }
+
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+        Box::pin(async move { SimChain::checkpoint(self, height) })
+    }
+}
+
+impl ChainSource for SimWallet {
     fn network(&self) -> Network {
         self.chain.network()
     }
@@ -698,6 +747,30 @@ impl BitcoinBackend for SimWallet {
         Box::pin(async move { Ok(self.chain.tip()) })
     }
 
+    fn get_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(async move { Ok(self.chain.get_txout(outpoint)) })
+    }
+
+    fn broadcast(
+        &self,
+        tx: &Transaction,
+    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+        let tx = tx.clone();
+        Box::pin(async move { self.chain.broadcast(&tx) })
+    }
+
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+        Box::pin(async move { self.chain.checkpoint(height) })
+    }
+}
+
+impl BitcoinWallet for SimWallet {
     fn list_unspent(
         &self,
         min_conf: u32,
@@ -717,34 +790,14 @@ impl BitcoinBackend for SimWallet {
         Box::pin(async move { Ok(self.new_address()) })
     }
 
-    fn get_txout(
-        &self,
-        outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
-        Box::pin(async move { Ok(self.chain.get_txout(outpoint)) })
-    }
-
-    fn sign_psbt(
+    fn sign_psbt_inputs(
         &self,
         psbt: &Psbt,
+        inputs_to_sign: &[OutPoint],
     ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
         let psbt = psbt.clone();
-        Box::pin(async move { self.sign_psbt_sync(&psbt) })
-    }
-
-    fn broadcast(
-        &self,
-        tx: &Transaction,
-    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
-        let tx = tx.clone();
-        Box::pin(async move { self.chain.broadcast(&tx) })
-    }
-
-    fn checkpoint(
-        &self,
-        height: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
-        Box::pin(async move { self.chain.checkpoint(height) })
+        let allowed = inputs_to_sign.to_vec();
+        Box::pin(async move { self.sign_psbt_inputs_sync(&psbt, &allowed) })
     }
 
     fn secret_key_for_outpoint(
@@ -881,12 +934,18 @@ mod tests {
         let psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
 
         // Alice signs only input 0.
-        let psbt_alice = alice.sign_psbt(&psbt).await.unwrap();
+        let psbt_alice = alice
+            .sign_psbt_inputs(&psbt, &[alice_utxo.outpoint])
+            .await
+            .unwrap();
         assert_eq!(psbt_alice.inputs[0].partial_sigs.len(), 1);
         assert_eq!(psbt_alice.inputs[1].partial_sigs.len(), 0);
 
         // Bob signs input 1 on top of Alice's partial PSBT.
-        let psbt_both = bob.sign_psbt(&psbt_alice).await.unwrap();
+        let psbt_both = bob
+            .sign_psbt_inputs(&psbt_alice, &[bob_utxo.outpoint])
+            .await
+            .unwrap();
         assert_eq!(psbt_both.inputs[0].partial_sigs.len(), 1);
         assert_eq!(psbt_both.inputs[1].partial_sigs.len(), 1);
 
@@ -934,7 +993,7 @@ mod tests {
         let unsigned1 = build_unsigned_tx(&[utxo.outpoint], &[(dest1.clone(), 99_000)]);
         let signed1 = finalize_p2wpkh_psbt(
             &alice
-                .sign_psbt(&Psbt::from_unsigned_tx(unsigned1).unwrap())
+                .sign_psbt_inputs(&Psbt::from_unsigned_tx(unsigned1).unwrap(), &[utxo.outpoint])
                 .await
                 .unwrap(),
         )
@@ -978,7 +1037,13 @@ mod tests {
             value: Amount::from_sat(utxo.amount_sat),
             script_pubkey: utxo.script_pubkey.clone(),
         });
-        let signed2 = finalize_p2wpkh_psbt(&alice.sign_psbt(&psbt2).await.unwrap()).unwrap();
+        let signed2 = finalize_p2wpkh_psbt(
+            &alice
+                .sign_psbt_inputs(&psbt2, &[utxo.outpoint])
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert!(matches!(
             alice.broadcast(&signed2).await,
             Err(BtcError::DoubleSpend(op)) if op == utxo.outpoint
@@ -1049,5 +1114,39 @@ mod tests {
         let json2 = serde_json::to_string(&without_pk).unwrap();
         let decoded2: WalletUtxo = serde_json::from_str(&json2).unwrap();
         assert_eq!(decoded2, without_pk);
+    }
+
+    #[tokio::test]
+    async fn sign_psbt_inputs_refuses_unapproved_wallet_input_and_split_backend_works() {
+        let chain = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let alice = chain.new_wallet("alice");
+        let bob = chain.new_wallet("bob");
+
+        let allowed_utxo = chain.fund(&alice, 100_000).unwrap();
+        let sneaked_utxo = chain.fund(&alice, 200_000).unwrap();
+        let dest = bob.fresh_address().await.unwrap();
+
+        let unsigned = build_unsigned_tx(
+            &[allowed_utxo.outpoint, sneaked_utxo.outpoint],
+            &[(dest, 299_000)],
+        );
+        let psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+
+        // Only approving `allowed_utxo` must refuse because `sneaked_utxo` also belongs to Alice.
+        let err = alice
+            .sign_psbt_inputs(&psbt, &[allowed_utxo.outpoint])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BtcError::Signing(_)), "unexpected error: {err}");
+
+        // SplitBackend pairs SimChain (ChainSource) with SimWallet (BitcoinWallet).
+        let split = crate::SplitBackend::new(chain.clone(), alice.clone());
+        assert_eq!(split.tip().await.unwrap().height, chain.tip().height);
+        let signed = split
+            .sign_psbt_inputs(&psbt, &[allowed_utxo.outpoint, sneaked_utxo.outpoint])
+            .await
+            .unwrap();
+        assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
+        assert_eq!(signed.inputs[1].partial_sigs.len(), 1);
     }
 }

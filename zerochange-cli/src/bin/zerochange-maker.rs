@@ -12,7 +12,7 @@ use licash::spend::ChainProfile;
 use nostr::prelude::ToBech32;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use zerochange_btc::{BitcoinBackend, CoreRpcBackend};
+use zerochange_btc::{ChainSource, CoreRpcBackend};
 use zerochange_cli::{
     configure_maker_reveal_guard, init_tracing, load_or_create_nostr_keys, open_licash_wallet,
     open_licash_wallet_offline, parse_network, parse_socks5_addr, wire_chain_checkpoints,

@@ -13,7 +13,7 @@ use licash_transport::Http;
 use licash_wallet::{Protection, Transport, Wallet};
 use nostr::prelude::{Keys, PublicKey};
 use tracing_subscriber::EnvFilter;
-use zerochange_btc::{BitcoinBackend, ChainTip, CoreRpcBackend};
+use zerochange_btc::{ChainSource, ChainTip};
 
 /// Initialize global `tracing` subscriber writing to `stderr` so `stdout` stays clean
 /// for machine-readable output (`--json`, `--print-nostr-offer`).
@@ -110,22 +110,22 @@ pub async fn open_licash_wallet(
     Ok(wallet)
 }
 
-/// Wire Bitcoin Core RPC checkpoints into `wallet.see_checkpoints(...)` and seed the wallet's
-/// locally observed chain tip via `wallet.saw_tip(tip.height)`.
-pub async fn wire_chain_checkpoints<T: Transport>(
+/// Wire a [`ChainSource`]'s checkpoints into `wallet.see_checkpoints(...)` and seed the
+/// wallet's locally observed chain tip via `wallet.saw_tip(tip.height)`.
+pub async fn wire_chain_checkpoints<T: Transport, C: ChainSource + 'static>(
     wallet: &Wallet<T>,
-    btc: Arc<CoreRpcBackend>,
+    chain: Arc<C>,
 ) -> anyhow::Result<ChainTip> {
-    let tip = btc
+    let tip = chain
         .tip()
         .await
-        .context("failed to fetch Bitcoin chain tip from Core RPC")?;
+        .context("failed to fetch Bitcoin chain tip")?;
     wallet.saw_tip(tip.height);
 
-    let btc_for_cp = Arc::clone(&btc);
+    let chain_for_cp = Arc::clone(&chain);
     wallet.see_checkpoints(Arc::new(move |height| {
-        let btc = Arc::clone(&btc_for_cp);
-        Box::pin(async move { btc.checkpoint(height).await.map_err(|e| e.to_string()) })
+        let chain = Arc::clone(&chain_for_cp);
+        Box::pin(async move { chain.checkpoint(height).await.map_err(|e| e.to_string()) })
     }));
 
     Ok(tip)
