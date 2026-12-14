@@ -1,6 +1,9 @@
 //! Shared helpers for `zerochange-maker` and `zerochange-taker` CLIs.
 
-use std::path::Path;
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
@@ -8,6 +11,7 @@ use licash::spend::ChainProfile;
 use licash_api::FEATURE_TX_LOCKS;
 use licash_transport::Http;
 use licash_wallet::{Protection, Transport, Wallet};
+use nostr::prelude::{Keys, PublicKey};
 use tracing_subscriber::EnvFilter;
 use zerochange_btc::{BitcoinBackend, ChainTip, CoreRpcBackend};
 
@@ -164,9 +168,120 @@ pub fn configure_maker_reveal_guard<T: Transport>(
     );
 }
 
+/// Parse a SOCKS5 proxy address given either as `<ip>:<port>` (e.g. `127.0.0.1:9050`)
+/// or with a `socks5://` / `socks5h://` scheme prefix.
+pub fn parse_socks5_addr(raw: &str) -> anyhow::Result<SocketAddr> {
+    let trimmed = raw.trim();
+    let without_scheme = if trimmed
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5h://"))
+    {
+        &trimmed[10..]
+    } else if trimmed
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://"))
+    {
+        &trimmed[9..]
+    } else {
+        trimmed
+    };
+    let addr_str = without_scheme.trim_end_matches('/');
+    addr_str.parse::<SocketAddr>().with_context(|| {
+        format!(
+            "invalid SOCKS5 proxy address '{raw}': expected <ip>:<port>, socks5://<ip>:<port>, or socks5h://<ip>:<port>"
+        )
+    })
+}
+
+/// Derive the default sidecar Nostr secret key path (`<wallet_path>.nostr.key`).
+pub fn default_nostr_key_path(wallet_path: &Path) -> PathBuf {
+    let mut os = wallet_path.as_os_str().to_os_string();
+    os.push(".nostr.key");
+    PathBuf::from(os)
+}
+
+/// Load or create a Nostr [`Keys`] identity for a ZeroChange node.
+///
+/// - If `explicit_secret` is `Some(s)`, parses `s` via [`Keys::parse`] (hex or `nsec1...`).
+/// - Otherwise reads `<wallet_path>.nostr.key` if it exists (trimmed hex or `nsec1...`),
+///   or generates a fresh keypair and persists its hex secret to `<wallet_path>.nostr.key`
+///   with mode `0600` on Unix.
+pub fn load_or_create_nostr_keys(
+    wallet_path: &Path,
+    explicit_secret: Option<&str>,
+) -> anyhow::Result<Keys> {
+    if let Some(secret) = explicit_secret {
+        return Keys::parse(secret.trim())
+            .context("invalid Nostr secret key: expected 64-char hex or nsec1...");
+    }
+
+    let key_path = default_nostr_key_path(wallet_path);
+    if key_path.exists() {
+        let raw = fs::read_to_string(&key_path).with_context(|| {
+            format!("failed to read Nostr secret key file '{}'", key_path.display())
+        })?;
+        return Keys::parse(raw.trim()).with_context(|| {
+            format!(
+                "invalid Nostr secret key in '{}': expected 64-char hex or nsec1...",
+                key_path.display()
+            )
+        });
+    }
+
+    let keys = Keys::generate();
+    let secret_hex = keys.secret_key().to_secret_hex();
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    let mut file = open_opts.open(&key_path).with_context(|| {
+        format!(
+            "failed to create Nostr secret key file '{}'",
+            key_path.display()
+        )
+    })?;
+    writeln!(file, "{secret_hex}").with_context(|| {
+        format!(
+            "failed to write Nostr secret key file '{}'",
+            key_path.display()
+        )
+    })?;
+    file.sync_all().with_context(|| {
+        format!(
+            "failed to flush Nostr secret key file '{}'",
+            key_path.display()
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+            format!(
+                "failed to set 0600 permissions on Nostr secret key file '{}'",
+                key_path.display()
+            )
+        })?;
+    }
+
+    Ok(keys)
+}
+
+/// Parse a Nostr [`PublicKey`] from 64-character hex or `npub1...` bech32 encoding.
+pub fn parse_public_key(s: &str) -> anyhow::Result<PublicKey> {
+    PublicKey::parse(s.trim())
+        .with_context(|| format!("invalid Nostr public key '{s}': expected 64-char hex or npub1..."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::prelude::ToBech32;
 
     #[test]
     fn parse_network_supports_all_known_networks_and_rejects_unknown() {
@@ -232,5 +347,80 @@ mod tests {
 
         // True on test network succeeds.
         configure_maker_reveal_guard(&wallet, ChainProfile::Core30DefaultRegtest, true).unwrap();
+    }
+
+    #[test]
+    fn parse_socks5_addr_accepts_plain_and_prefixed_and_rejects_invalid() {
+        let expected: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        assert_eq!(parse_socks5_addr("127.0.0.1:9050").unwrap(), expected);
+        assert_eq!(
+            parse_socks5_addr("socks5://127.0.0.1:9050").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_socks5_addr("socks5h://127.0.0.1:9050").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_socks5_addr("  SOCKS5H://127.0.0.1:9050/  ").unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_socks5_addr("socks5h://[::1]:9050").unwrap(),
+            "[::1]:9050".parse::<SocketAddr>().unwrap()
+        );
+
+        assert!(parse_socks5_addr("http://127.0.0.1:9050").is_err());
+        assert!(parse_socks5_addr("socks5h://localhost:9050").is_err());
+        assert!(parse_socks5_addr("not-a-socket-addr").is_err());
+    }
+
+    #[test]
+    fn load_or_create_nostr_keys_generates_persists_reloads_and_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("maker.sqlite");
+        let key_path = default_nostr_key_path(&wallet_path);
+        assert!(!key_path.exists());
+
+        // First call generates and persists the key with 0600 permissions on Unix.
+        let created = load_or_create_nostr_keys(&wallet_path, None).unwrap();
+        assert!(key_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Second call reloads the exact same identity from disk.
+        let reloaded = load_or_create_nostr_keys(&wallet_path, None).unwrap();
+        assert_eq!(created.public_key(), reloaded.public_key());
+
+        // Explicit hex secret overrides the file.
+        let other = Keys::generate();
+        let hex_secret = other.secret_key().to_secret_hex();
+        let from_hex = load_or_create_nostr_keys(&wallet_path, Some(&hex_secret)).unwrap();
+        assert_eq!(from_hex.public_key(), other.public_key());
+
+        // Explicit nsec secret overrides the file.
+        let nsec_secret = other.secret_key().to_bech32().unwrap();
+        let from_nsec = load_or_create_nostr_keys(&wallet_path, Some(&nsec_secret)).unwrap();
+        assert_eq!(from_nsec.public_key(), other.public_key());
+
+        // Invalid explicit secret fails cleanly.
+        assert!(load_or_create_nostr_keys(&wallet_path, Some("not-a-valid-key")).is_err());
+    }
+
+    #[test]
+    fn parse_public_key_supports_hex_and_npub_and_rejects_invalid() {
+        let keys = Keys::generate();
+        let expected = keys.public_key();
+        let hex_pk = expected.to_hex();
+        let npub_pk = expected.to_bech32().unwrap();
+
+        assert_eq!(parse_public_key(&hex_pk).unwrap(), expected);
+        assert_eq!(parse_public_key(&npub_pk).unwrap(), expected);
+        assert_eq!(parse_public_key(&format!("  {npub_pk}\n")).unwrap(), expected);
+        assert!(parse_public_key("not-a-pubkey").is_err());
     }
 }

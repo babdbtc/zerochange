@@ -138,7 +138,7 @@ Pre-sign cancellation takes `AbortRequest { round_id, abort_token, reason }`:
   Licash's `tx-lock` rules settle `Settled::Pay` by default so the taker cannot
   hold maker signatures for free.
 
-## Nostr orderbook mapping
+## Nostr orderbook and NIP-17 transport
 
 `MakerOffer` serializes directly as the `content` string of a replaceable Nostr
 event (`kind: 38340`, next to Licash's `kind: 38338` discovery events) with
@@ -148,3 +148,11 @@ tags:
 - `["network", "<bitcoin|mutinynet|signet|regtest>"]`
 - `["hub", "<hub_url>"]`
 - `["t", "zerochange-maker"]`
+- `["expiration", "<unix_timestamp>"]` (NIP-40)
+
+Round messages (`Fill`, `Sign`, `Abort`) and their responses (`Fill`, `Sign`,
+`Abort`, `Error`) are JSON-encoded as `NostrRpcRequest` / `NostrRpcResponse`
+inside `Kind::PrivateDirectMessage` rumors and delivered as NIP-59 gift wraps
+(NIP-44 encrypted, randomized outer timestamps, ephemeral outer signing keys).
+Takers generate a fresh ephemeral Nostr keypair per round so relays and makers
+cannot correlate a taker across rounds by pubkey.

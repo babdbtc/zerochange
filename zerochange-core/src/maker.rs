@@ -480,6 +480,30 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         Ok(newly_settled)
     }
 
+    /// Handles a transport-agnostic Step 1 `fill` request, validating PoDLE, reserving
+    /// a Maker UTXO, and persisting the reservation in SQLite.
+    pub async fn handle_fill_request(
+        &self,
+        req: FillRequest,
+    ) -> Result<MakerFillResponse, MakerReject> {
+        self.process_fill(req).await.map_err(MakerReject::from)
+    }
+
+    /// Handles a transport-agnostic Step 3 `sign` request, verifying the CoinJoin PSBT,
+    /// accepting the certified LiCash `TxHandover`, and returning the Maker's partial signature.
+    pub async fn handle_sign_request(
+        &self,
+        req: SignRequest,
+    ) -> Result<SignResponse, MakerReject> {
+        self.process_sign(req).await.map_err(MakerReject::from)
+    }
+
+    /// Handles a transport-agnostic `abort` request, releasing unsigned UTXO reservations
+    /// when authenticated by the round's `abort_token`.
+    pub fn handle_abort_request(&self, req: AbortRequest) -> Result<AbortResponse, MakerReject> {
+        self.process_abort(req).map_err(MakerReject::from)
+    }
+
     async fn process_fill(&self, req: FillRequest) -> Result<MakerFillResponse, ApiError> {
         self.prune_expired();
 
@@ -952,6 +976,25 @@ fn select_smallest_utxo<'a>(
         .min_by_key(|u| (u.amount_sat, u.outpoint))
 }
 
+/// Transport-agnostic rejection returned by [`MakerService`] RPC handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MakerReject {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for MakerReject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "maker rejected request (status {}): {}",
+            self.status, self.message
+        )
+    }
+}
+
+impl std::error::Error for MakerReject {}
+
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     error: String,
@@ -961,6 +1004,25 @@ struct ErrorBody {
 struct ApiError {
     status: StatusCode,
     message: String,
+}
+
+impl From<ApiError> for MakerReject {
+    fn from(err: ApiError) -> Self {
+        Self {
+            status: err.status.as_u16(),
+            message: err.message,
+        }
+    }
+}
+
+impl From<MakerReject> for ApiError {
+    fn from(err: MakerReject) -> Self {
+        let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        Self {
+            status,
+            message: err.message,
+        }
+    }
 }
 
 impl ApiError {
@@ -1030,19 +1092,30 @@ async fn handle_fill<T: Transport + 'static, B: BitcoinBackend + 'static>(
     State(service): State<Arc<MakerService<T, B>>>,
     Json(req): Json<FillRequest>,
 ) -> Result<Json<MakerFillResponse>, ApiError> {
-    service.process_fill(req).await.map(Json)
+    service
+        .handle_fill_request(req)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 async fn handle_sign<T: Transport + 'static, B: BitcoinBackend + 'static>(
     State(service): State<Arc<MakerService<T, B>>>,
     Json(req): Json<SignRequest>,
 ) -> Result<Json<SignResponse>, ApiError> {
-    service.process_sign(req).await.map(Json)
+    service
+        .handle_sign_request(req)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
 }
 
 async fn handle_abort<T: Transport + 'static, B: BitcoinBackend + 'static>(
     State(service): State<Arc<MakerService<T, B>>>,
     Json(req): Json<AbortRequest>,
 ) -> Result<Json<AbortResponse>, ApiError> {
-    service.process_abort(req).map(Json)
+    service
+        .handle_abort_request(req)
+        .map(Json)
+        .map_err(ApiError::from)
 }

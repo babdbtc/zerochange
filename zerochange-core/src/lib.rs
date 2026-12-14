@@ -1,6 +1,7 @@
 //! ZeroChange Maker daemon and Taker CoinJoin orchestrator over LiCash `tx-lock`s.
 
 pub mod maker;
+pub mod nostr_transport;
 pub mod taker;
 
 use thiserror::Error;
@@ -8,6 +9,7 @@ use zerochange_btc::BtcError;
 use zerochange_proto::ProtoError;
 
 pub use maker::*;
+pub use nostr_transport::*;
 pub use taker::*;
 
 /// Unified error type returned by ZeroChange Maker and Taker core operations.
@@ -27,6 +29,9 @@ pub enum CoreError {
 
     #[error("HTTP transport error: {0}")]
     Http(#[from] reqwest::Error),
+
+    #[error("Nostr transport error: {0}")]
+    Nostr(String),
 
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),

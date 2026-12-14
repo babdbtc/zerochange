@@ -65,8 +65,8 @@ pub enum CoinJoinOutcome {
 
 /// ZeroChange Taker orchestrator client.
 pub struct TakerClient<T: Transport, B: BitcoinBackend> {
-    wallet: Arc<Wallet<T>>,
-    btc: Arc<B>,
+    pub(crate) wallet: Arc<Wallet<T>>,
+    pub(crate) btc: Arc<B>,
     http: reqwest::Client,
 }
 
@@ -626,6 +626,18 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         }
     }
 
+    pub(crate) async fn broadcast_conflict_tx(
+        &self,
+        conflict_input: &UtxoRef,
+        refund_address: &Address,
+        conflict_fee_sat: u64,
+    ) -> Result<Txid, CoreError> {
+        let conflict_psbt = build_conflict_tx(conflict_input, refund_address, conflict_fee_sat)?;
+        let signed_conflict = self.btc.sign_psbt(&conflict_psbt).await?;
+        let conflict_tx = merge_and_finalize_p2wpkh_psbt(&conflict_psbt, &[signed_conflict])?;
+        Ok(self.btc.broadcast(&conflict_tx).await?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn abort_with_conflict(
         &self,
@@ -639,10 +651,9 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
     ) -> Result<CoinJoinOutcome, CoreError> {
         self.abort_makers(makers, round_id, &reason).await;
 
-        let conflict_psbt = build_conflict_tx(conflict_input, refund_address, conflict_fee_sat)?;
-        let signed_conflict = self.btc.sign_psbt(&conflict_psbt).await?;
-        let conflict_tx = merge_and_finalize_p2wpkh_psbt(&conflict_psbt, &[signed_conflict])?;
-        let conflict_txid = self.btc.broadcast(&conflict_tx).await?;
+        let conflict_txid = self
+            .broadcast_conflict_tx(conflict_input, refund_address, conflict_fee_sat)
+            .await?;
 
         Ok(CoinJoinOutcome::AbortedWithConflict {
             round_id: round_id.to_string(),
@@ -672,7 +683,7 @@ async fn request_sign_http(
     Ok(resp.json::<SignResponse>().await?)
 }
 
-fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
+pub(crate) fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
     UtxoRef {
         txid: utxo.outpoint.txid.to_string(),
         vout: utxo.outpoint.vout,
@@ -681,7 +692,7 @@ fn wallet_utxo_to_ref(utxo: &WalletUtxo) -> UtxoRef {
     }
 }
 
-fn validate_fill_response(
+pub(crate) fn validate_fill_response(
     url: &str,
     expected_round_id: &str,
     equal_sat: u64,
@@ -755,7 +766,7 @@ fn validate_fill_response(
     })
 }
 
-fn validate_sign_response(
+pub(crate) fn validate_sign_response(
     url: &str,
     expected_round_id: &str,
     base_psbt: &Psbt,

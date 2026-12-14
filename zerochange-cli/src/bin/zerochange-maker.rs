@@ -1,4 +1,5 @@
-//! `zerochange-maker` HTTP daemon serving changeless CoinJoin / PayJoin liquidity over LiCash.
+//! `zerochange-maker` daemon serving changeless CoinJoin / PayJoin liquidity over LiCash
+//! via HTTP and/or Nostr (`kind 38340` orderbook + NIP-17 encrypted P2P transport).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -8,14 +9,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context};
 use clap::Parser;
 use licash::spend::ChainProfile;
+use nostr::prelude::ToBech32;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use zerochange_btc::{BitcoinBackend, CoreRpcBackend};
 use zerochange_cli::{
-    configure_maker_reveal_guard, init_tracing, open_licash_wallet, open_licash_wallet_offline,
-    parse_network, wire_chain_checkpoints,
+    configure_maker_reveal_guard, init_tracing, load_or_create_nostr_keys, open_licash_wallet,
+    open_licash_wallet_offline, parse_network, parse_socks5_addr, wire_chain_checkpoints,
 };
-use zerochange_core::{MakerConfig, MakerService};
+use zerochange_core::{build_nostr_client, MakerConfig, MakerService, NostrMakerNode};
 use zerochange_proto::{MakerOffer, RoundMode, NOSTR_OFFER_KIND};
 
 /// ZeroChange Maker HTTP daemon offering changeless CoinJoin and PayJoin liquidity over LiCash.
@@ -104,6 +106,32 @@ struct MakerCli {
     #[arg(long, default_value_t = 15)]
     poll_secs: u64,
 
+    /// Comma-separated Nostr relay URLs (e.g. wss://relay.damus.io,wss://nos.lol) to publish
+    /// kind 38340 Maker offers and serve NIP-17 encrypted P2P CoinJoin RPCs.
+    #[arg(long, env = "ZEROCHANGE_RELAYS", value_delimiter = ',')]
+    relays: Vec<String>,
+
+    /// Optional Nostr secret key (64-char hex or nsec1...); overrides `<wallet>.nostr.key`.
+    #[arg(long, env = "ZEROCHANGE_NOSTR_SECRET")]
+    nostr_secret: Option<String>,
+
+    /// Optional SOCKS5 proxy address/URL (e.g. 127.0.0.1:9050 or socks5h://127.0.0.1:9050) for
+    /// Nostr relay connections. Falls back to `--proxy` if `--proxy` parses as a SOCKS5 SocketAddr.
+    #[arg(long)]
+    nostr_proxy: Option<String>,
+
+    /// NIP-40 expiration TTL in seconds for published Nostr kind 38340 offer events.
+    #[arg(long, default_value_t = 3600)]
+    offer_ttl_secs: u64,
+
+    /// Interval in seconds between periodic Nostr kind 38340 offer republishes.
+    #[arg(long, default_value_t = 900)]
+    republish_secs: u64,
+
+    /// Run Nostr-only without binding any HTTP port (requires `--relays`).
+    #[arg(long, default_value_t = false)]
+    no_http: bool,
+
     /// Print a Nostr kind 38340 offer event JSON template to stdout and exit.
     #[arg(long, default_value_t = false)]
     print_nostr_offer: bool,
@@ -114,6 +142,62 @@ struct MakerCli {
 }
 
 impl MakerCli {
+    fn cleaned_relays(&self) -> Vec<String> {
+        self.relays
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
+    fn resolved_nostr_proxy(&self) -> anyhow::Result<Option<SocketAddr>> {
+        if let Some(raw) = self.nostr_proxy.as_deref() {
+            return Ok(Some(parse_socks5_addr(raw)?));
+        }
+        if let Some(raw) = self.proxy.as_deref() {
+            match parse_socks5_addr(raw) {
+                Ok(addr) => return Ok(Some(addr)),
+                Err(err) => {
+                    tracing::warn!(
+                        proxy = %raw,
+                        %err,
+                        "--proxy is not a SOCKS5 ip:port address; Nostr client will not inherit --proxy (pass --nostr-proxy explicitly if needed)"
+                    );
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn validate(&self) -> anyhow::Result<Vec<String>> {
+        if self.min_equal_sat > self.max_equal_sat {
+            bail!(
+                "--min-equal-sat ({}) must be <= --max-equal-sat ({})",
+                self.min_equal_sat,
+                self.max_equal_sat
+            );
+        }
+        if self.poll_secs == 0 {
+            bail!("--poll-secs must be at least 1");
+        }
+        if self.reservation_ttl == 0 {
+            bail!("--reservation-ttl must be at least 1");
+        }
+        let relays = self.cleaned_relays();
+        if self.no_http && relays.is_empty() {
+            bail!("--no-http requires at least one Nostr relay via --relays or ZEROCHANGE_RELAYS");
+        }
+        if !relays.is_empty() {
+            if self.offer_ttl_secs == 0 {
+                bail!("--offer-ttl-secs must be at least 1");
+            }
+            if self.republish_secs == 0 {
+                bail!("--republish-secs must be at least 1");
+            }
+        }
+        Ok(relays)
+    }
+
     fn resolved_min_depth(&self, profile: ChainProfile) -> u32 {
         self.min_depth.unwrap_or_else(|| {
             if profile == ChainProfile::Core30DefaultRegtest {
@@ -182,20 +266,7 @@ async fn main() -> anyhow::Result<()> {
     init_tracing(args.json_log);
 
     let (btc_network, chain_profile) = parse_network(&args.network)?;
-
-    if args.min_equal_sat > args.max_equal_sat {
-        bail!(
-            "--min-equal-sat ({}) must be <= --max-equal-sat ({})",
-            args.min_equal_sat,
-            args.max_equal_sat
-        );
-    }
-    if args.poll_secs == 0 {
-        bail!("--poll-secs must be at least 1");
-    }
-    if args.reservation_ttl == 0 {
-        bail!("--reservation-ttl must be at least 1");
-    }
+    let relays = args.validate()?;
 
     // Handle --print-nostr-offer without requiring live hub or Bitcoin Core RPC connectivity.
     if args.print_nostr_offer {
@@ -254,33 +325,68 @@ async fn main() -> anyhow::Result<()> {
         MakerService::open(Arc::clone(&wallet), Arc::clone(&btc), config.clone())
             .context("failed to open Maker state database")?,
     );
-    let router = Arc::clone(&maker).router();
 
-    let listener = TcpListener::bind(args.listen)
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let nostr_task = if !relays.is_empty() {
+        let nostr_proxy = args.resolved_nostr_proxy()?;
+        let nostr_keys =
+            load_or_create_nostr_keys(&args.wallet, args.nostr_secret.as_deref())?;
+        let pubkey_hex = nostr_keys.public_key().to_hex();
+        let npub = nostr_keys
+            .public_key()
+            .to_bech32()
+            .unwrap_or_else(|_| pubkey_hex.clone());
+
+        let nostr_client = build_nostr_client(
+            Some(&nostr_keys),
+            &relays,
+            nostr_proxy,
+            Duration::from_secs(10),
+        )
         .await
-        .with_context(|| format!("failed to bind HTTP listener on {}", args.listen))?;
-    let local_addr = listener.local_addr().unwrap_or(args.listen);
+        .context("failed to connect Nostr client for Maker")?;
 
-    tracing::info!(
-        maker_id = %config.maker_id,
-        listen = %local_addr,
-        network = %config.network,
-        hub = %config.hub_url,
-        tip_height = tip.height,
-        min_equal_sat = config.min_equal_sat,
-        max_equal_sat = config.max_equal_sat,
-        headroom_sat = maker.available_headroom_sat(),
-        min_depth = config.min_depth,
-        require_podle = config.require_podle,
-        poll_secs = args.poll_secs,
-        "zerochange-maker listening"
-    );
+        let nostr_node = Arc::new(NostrMakerNode::new(
+            Arc::clone(&maker),
+            nostr_keys,
+            nostr_client.clone(),
+        ));
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        tracing::info!(
+            maker_id = %config.maker_id,
+            nostr_npub = %npub,
+            nostr_pubkey = %pubkey_hex,
+            relays = ?relays,
+            nostr_proxy = ?nostr_proxy,
+            offer_ttl_secs = args.offer_ttl_secs,
+            republish_secs = args.republish_secs,
+            "starting Nostr kind 38340 orderbook + NIP-17 P2P transport"
+        );
+
+        let offer_ttl_secs = args.offer_ttl_secs;
+        let republish_secs = args.republish_secs;
+        let nostr_shutdown_rx = shutdown_rx.clone();
+        let handle = tokio::spawn(async move {
+            let res = nostr_node
+                .run_loop(offer_ttl_secs, republish_secs, nostr_shutdown_rx)
+                .await;
+            if let Err(ref err) = res {
+                tracing::error!(%err, "Nostr maker node exited with error");
+            }
+            res
+        });
+
+        Some((nostr_client, handle))
+    } else {
+        None
+    };
+
     let poll_maker = Arc::clone(&maker);
     let poll_wallet = Arc::clone(&wallet);
     let poll_btc = Arc::clone(&btc);
     let poll_secs = args.poll_secs;
+    let mut poll_shutdown_rx = shutdown_rx.clone();
 
     let poll_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(poll_secs));
@@ -290,7 +396,7 @@ async fn main() -> anyhow::Result<()> {
 
         loop {
             tokio::select! {
-                _ = shutdown_rx.changed() => {
+                _ = poll_shutdown_rx.changed() => {
                     tracing::info!("settlement polling task shutting down");
                     break;
                 }
@@ -326,19 +432,92 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    axum::serve(listener, router)
+    if args.no_http {
+        tracing::info!(
+            maker_id = %config.maker_id,
+            network = %config.network,
+            hub = %config.hub_url,
+            tip_height = tip.height,
+            min_equal_sat = config.min_equal_sat,
+            max_equal_sat = config.max_equal_sat,
+            headroom_sat = maker.available_headroom_sat(),
+            min_depth = config.min_depth,
+            require_podle = config.require_podle,
+            poll_secs = args.poll_secs,
+            "zerochange-maker running in Nostr-only mode (--no-http)"
+        );
+
+        let (nostr_client, mut nostr_handle) = nostr_task
+            .expect("validated that --no-http requires non-empty --relays");
+        let mut nostr_result = None;
+
+        tokio::select! {
+            ctrl = tokio::signal::ctrl_c() => {
+                if let Err(err) = ctrl {
+                    tracing::warn!(%err, "failed to install Ctrl-C handler");
+                } else {
+                    tracing::info!("received Ctrl-C; shutting down zerochange-maker");
+                }
+            }
+            res = &mut nostr_handle => {
+                nostr_result = Some(res);
+            }
+        }
+
+        let _ = shutdown_tx.send(true);
+        if nostr_result.is_none() {
+            nostr_result = Some(nostr_handle.await);
+        }
+        nostr_client.shutdown().await;
+        let _ = poll_handle.await;
+
+        if let Some(Ok(Err(err))) = nostr_result {
+            return Err(err).context("Nostr maker node exited with error");
+        }
+        return Ok(());
+    }
+
+    let router = Arc::clone(&maker).router();
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener on {}", args.listen))?;
+    let local_addr = listener.local_addr().unwrap_or(args.listen);
+
+    tracing::info!(
+        maker_id = %config.maker_id,
+        listen = %local_addr,
+        network = %config.network,
+        hub = %config.hub_url,
+        tip_height = tip.height,
+        min_equal_sat = config.min_equal_sat,
+        max_equal_sat = config.max_equal_sat,
+        headroom_sat = maker.available_headroom_sat(),
+        min_depth = config.min_depth,
+        require_podle = config.require_podle,
+        poll_secs = args.poll_secs,
+        "zerochange-maker listening"
+    );
+
+    let shutdown_tx_for_http = shutdown_tx.clone();
+    let serve_result = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             if let Err(err) = tokio::signal::ctrl_c().await {
                 tracing::warn!(%err, "failed to install Ctrl-C handler");
             } else {
                 tracing::info!("received Ctrl-C; shutting down zerochange-maker");
             }
-            let _ = shutdown_tx.send(true);
+            let _ = shutdown_tx_for_http.send(true);
         })
-        .await
-        .context("zerochange-maker HTTP server exited with error")?;
+        .await;
 
+    let _ = shutdown_tx.send(true);
     let _ = poll_handle.await;
+    if let Some((nostr_client, nostr_handle)) = nostr_task {
+        let _ = nostr_handle.await;
+        nostr_client.shutdown().await;
+    }
+
+    serve_result.context("zerochange-maker HTTP server exited with error")?;
     Ok(())
 }
 
@@ -379,6 +558,12 @@ mod tests {
         assert!(!cli.no_podle);
         assert!(!cli.allow_unprotected_dev);
         assert_eq!(cli.poll_secs, 15);
+        assert!(cli.relays.is_empty());
+        assert!(cli.nostr_secret.is_none());
+        assert!(cli.nostr_proxy.is_none());
+        assert_eq!(cli.offer_ttl_secs, 3600);
+        assert_eq!(cli.republish_secs, 900);
+        assert!(!cli.no_http);
         assert!(!cli.print_nostr_offer);
         assert!(!cli.json_log);
     }
@@ -458,5 +643,83 @@ mod tests {
         let parsed_content: MakerOffer =
             serde_json::from_str(template["content"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_content, offer);
+    }
+
+    #[test]
+    fn parse_maker_cli_nostr_flags_and_validation() {
+        let cli = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--relays",
+            "wss://relay1.example,wss://relay2.example",
+            "--nostr-secret",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "--proxy",
+            "socks5h://127.0.0.1:9050",
+            "--offer-ttl-secs",
+            "1800",
+            "--republish-secs",
+            "300",
+            "--no-http",
+        ])
+        .unwrap();
+
+        let relays = cli.validate().unwrap();
+        assert_eq!(
+            relays,
+            vec![
+                "wss://relay1.example".to_string(),
+                "wss://relay2.example".to_string()
+            ]
+        );
+        assert!(cli.no_http);
+        assert_eq!(cli.offer_ttl_secs, 1800);
+        assert_eq!(cli.republish_secs, 300);
+        assert_eq!(
+            cli.resolved_nostr_proxy().unwrap(),
+            Some("127.0.0.1:9050".parse().unwrap())
+        );
+
+        // Explicit --nostr-proxy overrides --proxy.
+        let cli_override = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--relays",
+            "wss://relay.example",
+            "--proxy",
+            "socks5h://127.0.0.1:9050",
+            "--nostr-proxy",
+            "127.0.0.1:9150",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_override.resolved_nostr_proxy().unwrap(),
+            Some("127.0.0.1:9150".parse().unwrap())
+        );
+
+        // --no-http without --relays is rejected.
+        let cli_no_relays = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--no-http",
+        ])
+        .unwrap();
+        let err = cli_no_relays.validate().unwrap_err();
+        assert!(err.to_string().contains("--no-http"));
     }
 }

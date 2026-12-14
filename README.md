@@ -45,15 +45,21 @@ What works today:
 - Changeless CoinJoin PSBT construction, maker verification, and P2WPKH
   finalization (`zerochange-proto`)
 - PoDLE (secp256k1 DLEQ) anti-snooping proofs with SQLite replay persistence
-- Maker HTTP daemon (`zerochange-maker`) with SQLite-persisted reservations,
-  unsigned reservation TTLs, token-authenticated pre-sign `/v1/abort`,
-  balance-aware headroom tracking, and background `tx-lock` settlement polling
-- Taker CLI (`zerochange-taker`) with offer discovery, concurrent maker signing,
-  automatic conflict-tx abort on post-lock failures, and 2-party PayJoin mode
-- Full cryptographic integration tests against an in-process `licash-hub` and
-  P2WPKH simulator (`SimChain`), covering happy path, flaky-maker conflict
-  refund, taker withholding expiry pay, broadcast-failure conflict refund,
-  PoDLE replay, TTL expiry, and restart persistence
+- Nostr orderbook (`kind 38340`) publishing/discovery and NIP-17 (NIP-44 +
+  NIP-59 gift-wrapped) P2P round sessions with ephemeral per-round taker keys
+  and optional SOCKS5/Tor proxy support
+- Maker daemon (`zerochange-maker`) serving Nostr NIP-17, HTTP, or both, with
+  SQLite-persisted reservations, unsigned reservation TTLs, token-authenticated
+  pre-sign abort, balance-aware headroom tracking, and background `tx-lock`
+  settlement polling
+- Taker CLI (`zerochange-taker`) with Nostr and HTTP offer discovery, concurrent
+  maker signing, automatic conflict-tx abort on post-lock failures, and 2-party
+  PayJoin mode
+- Full cryptographic integration tests against an in-process `licash-hub`,
+  in-process Nostr `MockRelay`, and P2WPKH simulator (`SimChain`), covering
+  HTTP and Nostr-only happy paths, flaky-maker conflict refunds, taker
+  withholding expiry pay, broadcast-failure conflict refunds, PoDLE replay, TTL
+  expiry, and restart persistence
 
 What is not built yet:
 - Direct `licash-contracts` wiring in `zerochange-maker` for live graph-20+
@@ -61,19 +67,17 @@ What is not built yet:
   `--allow-unprotected-dev` on test networks)
 - BDK wallet backend (Bitcoin Core descriptor RPC does not export raw keys for
   taker PoDLE proofs, so Core RPC currently requires `--no-podle` makers)
-- Nostr orderbook publishing/discovery (`kind 38340`) and NIP-17 sessions over
-  Tor (currently direct HTTP)
 - Arbitrary-amount 2-party PayJoin (current PayJoin mode still uses equal
   outputs)
 
 ## Workspace
 
-- `crates/zerochange-proto` — wire types, PoDLE DLEQ proofs, changeless PSBT
+- `zerochange-proto` — wire types, PoDLE DLEQ proofs, changeless PSBT
   builder/verifier, canonical witness-stripped tx serialization
-- `crates/zerochange-btc` — `BitcoinBackend` trait, Bitcoin Core JSON-RPC
+- `zerochange-btc` — `BitcoinBackend` trait, Bitcoin Core JSON-RPC
   client, and in-memory P2WPKH regtest simulator (`SimChain`)
-- `crates/zerochange-core` — `MakerService`, `TakerClient`, and end-to-end tests
-- `crates/zerochange-cli` — `zerochange-maker` and `zerochange-taker` binaries
+- `zerochange-core` — `MakerService`, `TakerClient`, and end-to-end tests
+- `zerochange-cli` — `zerochange-maker` and `zerochange-taker` binaries
 
 ## Build and test
 
@@ -92,7 +96,7 @@ your local path.
 ## CLI usage (regtest / Mutinynet)
 
 Initialize and fund a Licash wallet first using `licash-wallet`, then run a
-maker:
+maker over Nostr (no open inbound port required, optionally over Tor SOCKS5):
 
 ```sh
 cargo run --bin zerochange-maker -- \
@@ -100,17 +104,19 @@ cargo run --bin zerochange-maker -- \
   --hub http://127.0.0.1:38338 \
   --rpc-url http://licash:licash@127.0.0.1:18443/wallet/maker1 \
   --network regtest \
-  --listen 127.0.0.1:9101 \
+  --relays wss://relay.example \
+  --no-http \
   --max-ecash-change 500000 \
   --no-podle \
   --allow-unprotected-dev
 ```
 
-Inspect maker offers and run a round as taker:
+Discover makers on Nostr and run a round over NIP-17 gift-wrapped DMs:
 
 ```sh
 cargo run --bin zerochange-taker -- offers \
-  --makers http://127.0.0.1:9101,http://127.0.0.1:9102,http://127.0.0.1:9103
+  --relays wss://relay.example \
+  --hub http://127.0.0.1:38338
 
 cargo run --bin zerochange-taker -- coinjoin \
   --wallet ./taker.sqlite \
@@ -119,19 +125,12 @@ cargo run --bin zerochange-taker -- coinjoin \
   --network regtest \
   --equal-sat 5000000 \
   --min-depth 1 \
-  --makers http://127.0.0.1:9101,http://127.0.0.1:9102,http://127.0.0.1:9103
+  --relays wss://relay.example
 ```
 
-Print a Nostr `kind 38340` offer template:
-
-```sh
-cargo run --bin zerochange-maker -- \
-  --wallet ./maker.sqlite \
-  --hub https://hub.example \
-  --rpc-url http://127.0.0.1:18443 \
-  --maker-id maker-1 \
-  --print-nostr-offer
-```
+Direct HTTP mode is also supported via `--listen` (maker) and `--makers`
+(taker) for local testing. Pass `--proxy socks5h://127.0.0.1:9050` to route
+both Licash hub HTTP and Nostr relay traffic through Tor.
 
 ## License
 

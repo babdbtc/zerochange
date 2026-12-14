@@ -23,11 +23,15 @@ reqwest.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tracing.workspace = true
 uuid.workspace = true
+futures-util.workspace = true
+nostr.workspace = true
+nostr-sdk.workspace = true
 rusqlite = { version = "0.41", features = ["bundled"] }
 
 [dev-dependencies]
 licash-hub.workspace = true
 licash-transport.workspace = true
+nostr-sdk = { version = "0.45.6", features = ["local-relay"] }
 tempfile.workspace = true
 rand.workspace = true
 tracing-subscriber.workspace = true

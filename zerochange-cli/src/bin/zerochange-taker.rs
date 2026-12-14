@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 use bitcoin::consensus::encode::serialize_hex;
@@ -13,13 +14,17 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use licash_api::Settled;
 use licash_transport::Http;
 use licash_wallet::{LockState, Transport};
+use nostr::prelude::{PublicKey, ToBech32};
 use serde::Serialize;
 use zerochange_btc::CoreRpcBackend;
 use zerochange_cli::{
-    init_tracing, open_licash_wallet, open_licash_wallet_offline, parse_network,
-    wire_chain_checkpoints,
+    init_tracing, open_licash_wallet, open_licash_wallet_offline, parse_network, parse_public_key,
+    parse_socks5_addr, wire_chain_checkpoints,
 };
-use zerochange_core::{CoinJoinOutcome, TakerClient, TakerConfig};
+use zerochange_core::{
+    build_nostr_client, discover_makers, CoinJoinOutcome, NostrTakerConfig, TakerClient,
+    TakerConfig,
+};
 use zerochange_proto::{MakerOffer, RoundMode};
 
 /// ZeroChange Taker CLI for changeless CoinJoin / PayJoin rounds over LiCash.
@@ -36,7 +41,7 @@ struct TakerCli {
 
 #[derive(Debug, Subcommand)]
 enum TakerCommand {
-    /// Query GET /v1/offer across one or more Maker URLs.
+    /// Query Maker offers over HTTP (`--makers`) and/or Nostr kind 38340 orderbook (`--relays`).
     Offers(OffersArgs),
 
     /// Execute a changeless CoinJoin (or PayJoin) round with one or more Makers.
@@ -49,16 +54,57 @@ enum TakerCommand {
 #[derive(Debug, Args)]
 struct OffersArgs {
     /// Comma-separated Maker base URLs (e.g. http://127.0.0.1:9101,http://127.0.0.1:9102).
-    #[arg(long, required = true, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',')]
     makers: Vec<String>,
 
-    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for Maker HTTP requests.
+    /// Comma-separated Nostr relay URLs (e.g. wss://relay.damus.io,wss://nos.lol) to discover
+    /// kind 38340 Maker offers.
+    #[arg(long, env = "ZEROCHANGE_RELAYS", value_delimiter = ',')]
+    relays: Vec<String>,
+
+    /// Optional LiCash hub URL filter for Nostr kind 38340 discovery.
+    #[arg(long)]
+    hub: Option<String>,
+
+    /// Optional network filter (e.g. mainnet, mutinynet, signet, regtest) for Nostr discovery.
+    #[arg(long)]
+    network: Option<String>,
+
+    /// Timeout in seconds when querying Nostr relays for kind 38340 Maker offers.
+    #[arg(long, default_value_t = 5)]
+    discovery_timeout_secs: u64,
+
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for HTTP and Nostr connections.
     #[arg(long)]
     proxy: Option<String>,
 
     /// Output fetched offers as JSON.
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+impl OffersArgs {
+    fn validate(&self) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let makers: Vec<String> = self
+            .makers
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let relays: Vec<String> = self
+            .relays
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+        if makers.is_empty() && relays.is_empty() {
+            bail!("at least one of --makers or --relays must be provided");
+        }
+        if !relays.is_empty() && self.discovery_timeout_secs == 0 {
+            bail!("--discovery-timeout-secs must be at least 1");
+        }
+        Ok((makers, relays))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -110,9 +156,25 @@ struct CoinjoinArgs {
     #[arg(long, default_value_t = 1_000)]
     conflict_fee_sat: u64,
 
-    /// Comma-separated Maker base URLs (e.g. http://127.0.0.1:9101,http://127.0.0.1:9102).
-    #[arg(long, required = true, value_delimiter = ',')]
+    /// Comma-separated Maker base URLs for HTTP mode (e.g. http://127.0.0.1:9101,http://127.0.0.1:9102).
+    #[arg(long, value_delimiter = ',')]
     makers: Vec<String>,
+
+    /// Comma-separated Nostr relay URLs for NIP-17 mode (e.g. wss://relay.damus.io,wss://nos.lol).
+    #[arg(long, env = "ZEROCHANGE_RELAYS", value_delimiter = ',')]
+    relays: Vec<String>,
+
+    /// Optional comma-separated Maker Nostr public keys (npub1... or 64-char hex) to allowlist in Nostr mode.
+    #[arg(long, value_delimiter = ',')]
+    maker_pubkeys: Vec<String>,
+
+    /// Timeout in seconds when querying Nostr relays for kind 38340 Maker offers.
+    #[arg(long, default_value_t = 5)]
+    discovery_timeout_secs: u64,
+
+    /// Timeout in seconds for each NIP-17 Maker fill/sign RPC request.
+    #[arg(long, default_value_t = 30)]
+    rpc_timeout_secs: u64,
 
     /// Minimum number of compatible Makers required to execute the round.
     #[arg(long, default_value_t = 1)]
@@ -143,6 +205,68 @@ struct CoinjoinArgs {
     json: bool,
 }
 
+#[derive(Debug)]
+enum CoinjoinTransport {
+    Http {
+        maker_urls: Vec<String>,
+    },
+    Nostr {
+        relays: Vec<String>,
+        maker_pubkeys: Vec<PublicKey>,
+    },
+}
+
+impl CoinjoinArgs {
+    fn resolve_transport(&self) -> anyhow::Result<CoinjoinTransport> {
+        let maker_urls: Vec<String> = self
+            .makers
+            .iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        let relays: Vec<String> = self
+            .relays
+            .iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
+
+        match (maker_urls.is_empty(), relays.is_empty()) {
+            (true, true) => {
+                bail!("exactly one of --makers (HTTP mode) or --relays (Nostr NIP-17 mode) must be provided");
+            }
+            (false, false) => {
+                bail!("--makers and --relays are mutually exclusive; specify only one transport mode");
+            }
+            (false, true) => {
+                if !self.maker_pubkeys.is_empty() {
+                    bail!("--maker-pubkeys can only be used with --relays (Nostr mode)");
+                }
+                Ok(CoinjoinTransport::Http { maker_urls })
+            }
+            (true, false) => {
+                if self.discovery_timeout_secs == 0 {
+                    bail!("--discovery-timeout-secs must be at least 1");
+                }
+                if self.rpc_timeout_secs == 0 {
+                    bail!("--rpc-timeout-secs must be at least 1");
+                }
+                let maker_pubkeys = self
+                    .maker_pubkeys
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(parse_public_key)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(CoinjoinTransport::Nostr {
+                    relays,
+                    maker_pubkeys,
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct StatusArgs {
     /// Path to the LiCash SQLite wallet file.
@@ -164,7 +288,14 @@ struct StatusArgs {
 
 #[derive(Debug, Serialize)]
 struct OfferEntry {
-    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    npub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_at: Option<u64>,
     offer: MakerOffer,
 }
 
@@ -306,85 +437,174 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
-    let http = Http::new(args.proxy.as_deref()).context("failed to initialize HTTP transport")?;
-    let mut fetched = Vec::new();
+fn format_modes(modes: &[RoundMode]) -> String {
+    modes
+        .iter()
+        .map(|m| match m {
+            RoundMode::CoinJoin => "coinjoin",
+            RoundMode::PayJoin => "payjoin",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
-    for raw_url in &args.makers {
-        let base = raw_url.trim().trim_end_matches('/').to_string();
-        if base.is_empty() {
-            continue;
-        }
-        let endpoint = format!("{base}/v1/offer");
-        match http.request(&endpoint, None).await {
-            Ok(resp) if (200..300).contains(&resp.status) => {
-                match serde_json::from_slice::<MakerOffer>(&resp.body) {
-                    Ok(offer) => fetched.push(OfferEntry { url: base, offer }),
-                    Err(err) => {
-                        tracing::warn!(url = %base, %err, "failed to decode maker offer JSON");
+async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
+    let (makers, relays) = args.validate()?;
+
+    let mut http_fetched = Vec::new();
+    if !makers.is_empty() {
+        let http =
+            Http::new(args.proxy.as_deref()).context("failed to initialize HTTP transport")?;
+        for base in &makers {
+            let endpoint = format!("{base}/v1/offer");
+            match http.request(&endpoint, None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    match serde_json::from_slice::<MakerOffer>(&resp.body) {
+                        Ok(offer) => http_fetched.push(OfferEntry {
+                            url: Some(base.clone()),
+                            npub: None,
+                            pubkey: None,
+                            created_at: None,
+                            offer,
+                        }),
+                        Err(err) => {
+                            tracing::warn!(url = %base, %err, "failed to decode maker offer JSON");
+                        }
                     }
                 }
+                Ok(resp) => {
+                    tracing::warn!(
+                        url = %base,
+                        status = resp.status,
+                        "maker /v1/offer returned non-2xx status"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(url = %base, %err, "failed to reach maker /v1/offer");
+                }
             }
-            Ok(resp) => {
-                tracing::warn!(
-                    url = %base,
-                    status = resp.status,
-                    "maker /v1/offer returned non-2xx status"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(url = %base, %err, "failed to reach maker /v1/offer");
-            }
+        }
+    }
+
+    let mut nostr_fetched = Vec::new();
+    if !relays.is_empty() {
+        let socks5_proxy = args
+            .proxy
+            .as_deref()
+            .map(parse_socks5_addr)
+            .transpose()
+            .context(
+                "Nostr discovery requires --proxy to be a SOCKS5 socket address (e.g. socks5h://127.0.0.1:9050)",
+            )?;
+
+        let client = build_nostr_client(None, &relays, socks5_proxy, Duration::from_secs(10))
+            .await
+            .context("failed to connect to Nostr relays")?;
+        let discovered_res = discover_makers(
+            &client,
+            args.hub.as_deref(),
+            args.network.as_deref(),
+            Duration::from_secs(args.discovery_timeout_secs),
+        )
+        .await;
+        client.shutdown().await;
+        let discovered = discovered_res.context("failed to discover Makers over Nostr")?;
+
+        for m in discovered {
+            let pubkey_hex = m.pubkey.to_hex();
+            let npub = m.pubkey.to_bech32().unwrap_or_else(|_| pubkey_hex.clone());
+            nostr_fetched.push(OfferEntry {
+                url: None,
+                npub: Some(npub),
+                pubkey: Some(pubkey_hex),
+                created_at: Some(m.created_at),
+                offer: m.offer,
+            });
         }
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&fetched)?);
+        let mut combined = Vec::with_capacity(http_fetched.len() + nostr_fetched.len());
+        combined.extend(http_fetched);
+        combined.extend(nostr_fetched);
+        println!("{}", serde_json::to_string_pretty(&combined)?);
         return Ok(());
     }
 
-    if fetched.is_empty() {
+    if http_fetched.is_empty() && nostr_fetched.is_empty() {
         println!("No valid Maker offers returned.");
         return Ok(());
     }
 
-    println!(
-        "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} HUB",
-        "URL",
-        "MAKER ID",
-        "NETWORK",
-        "EQUAL RANGE (SAT)",
-        "HEADROOM",
-        "FEE (BASE+PPM)",
-        "DEPTH",
-        "MODES"
-    );
-    println!("{}", "-".repeat(145));
-    for entry in &fetched {
-        let o = &entry.offer;
-        let range = format!("{}..{}", o.min_equal_sat, o.max_equal_sat);
-        let fee = format!("{}+{}ppm", o.fee_base_sat, o.fee_ppm);
-        let modes = o
-            .modes
-            .iter()
-            .map(|m| match m {
-                RoundMode::CoinJoin => "coinjoin",
-                RoundMode::PayJoin => "payjoin",
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+    if !http_fetched.is_empty() {
         println!(
-            "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} {}",
-            entry.url,
-            o.maker_id,
-            o.network,
-            range,
-            o.max_ecash_change_sat,
-            fee,
-            o.min_depth,
-            modes,
-            o.hub
+            "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} HUB",
+            "URL",
+            "MAKER ID",
+            "NETWORK",
+            "EQUAL RANGE (SAT)",
+            "HEADROOM",
+            "FEE (BASE+PPM)",
+            "DEPTH",
+            "MODES"
         );
+        println!("{}", "-".repeat(145));
+        for entry in &http_fetched {
+            let o = &entry.offer;
+            let range = format!("{}..{}", o.min_equal_sat, o.max_equal_sat);
+            let fee = format!("{}+{}ppm", o.fee_base_sat, o.fee_ppm);
+            let modes = format_modes(&o.modes);
+            println!(
+                "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} {}",
+                entry.url.as_deref().unwrap_or(""),
+                o.maker_id,
+                o.network,
+                range,
+                o.max_ecash_change_sat,
+                fee,
+                o.min_depth,
+                modes,
+                o.hub
+            );
+        }
+    }
+
+    if !nostr_fetched.is_empty() {
+        if !http_fetched.is_empty() {
+            println!();
+        }
+        println!(
+            "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} HUB",
+            "NPUB",
+            "PUBKEY",
+            "MAKER ID",
+            "NETWORK",
+            "EQUAL RANGE (SAT)",
+            "HEADROOM",
+            "FEE (BASE+PPM)",
+            "DEPTH",
+            "MODES"
+        );
+        println!("{}", "-".repeat(250));
+        for entry in &nostr_fetched {
+            let o = &entry.offer;
+            let range = format!("{}..{}", o.min_equal_sat, o.max_equal_sat);
+            let fee = format!("{}+{}ppm", o.fee_base_sat, o.fee_ppm);
+            let modes = format_modes(&o.modes);
+            println!(
+                "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} {}",
+                entry.npub.as_deref().unwrap_or(""),
+                entry.pubkey.as_deref().unwrap_or(""),
+                o.maker_id,
+                o.network,
+                range,
+                o.max_ecash_change_sat,
+                fee,
+                o.min_depth,
+                modes,
+                o.hub
+            );
+        }
     }
 
     Ok(())
@@ -392,6 +612,7 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
 
 async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     let (btc_network, chain_profile) = parse_network(&args.network)?;
+    let transport = args.resolve_transport()?;
 
     let recipient_address = match &args.recipient {
         Some(raw) => {
@@ -406,15 +627,17 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
         None => None,
     };
 
-    let maker_urls: Vec<String> = args
-        .makers
-        .into_iter()
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty())
-        .collect();
-    if maker_urls.is_empty() {
-        bail!("--makers must contain at least one non-empty Maker URL");
-    }
+    let nostr_socks5_proxy = match &transport {
+        CoinjoinTransport::Nostr { .. } => args
+            .proxy
+            .as_deref()
+            .map(parse_socks5_addr)
+            .transpose()
+            .context(
+                "Nostr mode requires --proxy to be a SOCKS5 socket address (e.g. socks5h://127.0.0.1:9050)",
+            )?,
+        CoinjoinTransport::Http { .. } => None,
+    };
 
     let wallet = open_licash_wallet(&args.wallet, &args.hub, args.proxy.as_deref()).await?;
     if wallet.network() != chain_profile {
@@ -430,32 +653,75 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
             .context("failed to initialize Bitcoin Core RPC backend")?,
     );
     let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
-    tracing::info!(
-        network = %chain_profile.name(),
-        tip_height = tip.height,
-        hub = %args.hub,
-        makers = maker_urls.len(),
-        equal_sat = args.equal_sat,
-        "starting ZeroChange round"
-    );
 
     let taker = TakerClient::new(wallet, btc).context("failed to initialize TakerClient")?;
-    let config = TakerConfig {
-        hub_url: args.hub,
-        mode: args.mode.into(),
-        equal_sat: args.equal_sat,
-        miner_fee_sat: args.miner_fee_sat,
-        conflict_fee_sat: args.conflict_fee_sat,
-        maker_urls,
-        min_makers: args.min_makers,
-        lock_expiry_blocks: args.lock_expiry_blocks,
-        min_depth: args.min_depth,
-        min_confirmations: args.min_confirmations,
-        recipient_address,
-        skip_broadcast_for_test: false,
-    };
 
-    let outcome = taker.run_round(&config).await?;
+    let outcome = match transport {
+        CoinjoinTransport::Http { maker_urls } => {
+            tracing::info!(
+                network = %chain_profile.name(),
+                tip_height = tip.height,
+                hub = %args.hub,
+                transport = "http",
+                makers = maker_urls.len(),
+                equal_sat = args.equal_sat,
+                "starting ZeroChange round"
+            );
+            let config = TakerConfig {
+                hub_url: args.hub,
+                mode: args.mode.into(),
+                equal_sat: args.equal_sat,
+                miner_fee_sat: args.miner_fee_sat,
+                conflict_fee_sat: args.conflict_fee_sat,
+                maker_urls,
+                min_makers: args.min_makers,
+                lock_expiry_blocks: args.lock_expiry_blocks,
+                min_depth: args.min_depth,
+                min_confirmations: args.min_confirmations,
+                recipient_address,
+                skip_broadcast_for_test: false,
+            };
+            taker.run_round(&config).await?
+        }
+        CoinjoinTransport::Nostr {
+            relays,
+            maker_pubkeys,
+        } => {
+            tracing::info!(
+                network = %chain_profile.name(),
+                tip_height = tip.height,
+                hub = %args.hub,
+                transport = "nostr",
+                relays = ?relays,
+                maker_pubkeys = maker_pubkeys.len(),
+                equal_sat = args.equal_sat,
+                "starting ZeroChange round over Nostr NIP-17"
+            );
+            let client =
+                build_nostr_client(None, &relays, nostr_socks5_proxy, Duration::from_secs(10))
+                    .await
+                    .context("failed to connect to Nostr relays")?;
+            let nostr_cfg = NostrTakerConfig {
+                hub_url: args.hub,
+                mode: args.mode.into(),
+                equal_sat: args.equal_sat,
+                miner_fee_sat: args.miner_fee_sat,
+                conflict_fee_sat: args.conflict_fee_sat,
+                maker_pubkeys,
+                min_makers: args.min_makers,
+                lock_expiry_blocks: args.lock_expiry_blocks,
+                min_depth: args.min_depth,
+                min_confirmations: args.min_confirmations,
+                recipient_address,
+                discovery_timeout: Duration::from_secs(args.discovery_timeout_secs),
+                rpc_timeout: Duration::from_secs(args.rpc_timeout_secs),
+                skip_broadcast_for_test: false,
+            };
+            let outcome_res = taker.run_round_nostr(&client, &nostr_cfg).await;
+            client.shutdown().await;
+            outcome_res?
+        }
+    };
 
     if args.json {
         let dto = OutcomeJson::from(&outcome);
@@ -758,6 +1024,156 @@ mod tests {
                 assert!(!args.json);
             }
             other => panic!("expected Status subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_taker_offers_nostr_relays_and_validation() {
+        let cli = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "offers",
+            "--relays",
+            "wss://relay1.example,wss://relay2.example",
+            "--hub",
+            "https://hub.example",
+            "--network",
+            "mutinynet",
+            "--discovery-timeout-secs",
+            "12",
+            "--json",
+        ])
+        .unwrap();
+
+        match cli.command {
+            TakerCommand::Offers(args) => {
+                let (makers, relays) = args.validate().unwrap();
+                assert!(makers.is_empty());
+                assert_eq!(
+                    relays,
+                    vec![
+                        "wss://relay1.example".to_string(),
+                        "wss://relay2.example".to_string()
+                    ]
+                );
+                assert_eq!(args.hub.as_deref(), Some("https://hub.example"));
+                assert_eq!(args.network.as_deref(), Some("mutinynet"));
+                assert_eq!(args.discovery_timeout_secs, 12);
+                assert!(args.json);
+            }
+            other => panic!("expected Offers subcommand, got {other:?}"),
+        }
+
+        // Neither --makers nor --relays fails validation.
+        let cli_empty = TakerCli::try_parse_from(["zerochange-taker", "offers"]).unwrap();
+        match cli_empty.command {
+            TakerCommand::Offers(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("--makers or --relays"));
+            }
+            other => panic!("expected Offers subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_taker_coinjoin_nostr_relays_and_maker_pubkeys() {
+        let k1 = nostr::prelude::Keys::generate();
+        let k2 = nostr::prelude::Keys::generate();
+        let pk1_npub = k1.public_key().to_bech32().unwrap();
+        let pk2_hex = k2.public_key().to_hex();
+        let pubkeys_arg = format!("{pk1_npub},{pk2_hex}");
+
+        let cli = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--equal-sat",
+            "500000",
+            "--relays",
+            "wss://relay1.example,wss://relay2.example",
+            "--maker-pubkeys",
+            &pubkeys_arg,
+            "--discovery-timeout-secs",
+            "8",
+            "--rpc-timeout-secs",
+            "45",
+        ])
+        .unwrap();
+
+        match cli.command {
+            TakerCommand::Coinjoin(args) => {
+                assert_eq!(args.discovery_timeout_secs, 8);
+                assert_eq!(args.rpc_timeout_secs, 45);
+                match args.resolve_transport().unwrap() {
+                    CoinjoinTransport::Nostr {
+                        relays,
+                        maker_pubkeys,
+                    } => {
+                        assert_eq!(
+                            relays,
+                            vec![
+                                "wss://relay1.example".to_string(),
+                                "wss://relay2.example".to_string()
+                            ]
+                        );
+                        assert_eq!(maker_pubkeys, vec![k1.public_key(), k2.public_key()]);
+                    }
+                    other => panic!("expected Nostr transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+
+        // Specifying both --makers and --relays is rejected.
+        let cli_both = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--equal-sat",
+            "500000",
+            "--makers",
+            "http://127.0.0.1:9101",
+            "--relays",
+            "wss://relay.example",
+        ])
+        .unwrap();
+        match cli_both.command {
+            TakerCommand::Coinjoin(args) => {
+                let err = args.resolve_transport().unwrap_err();
+                assert!(err.to_string().contains("mutually exclusive"));
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+
+        // Specifying neither --makers nor --relays is rejected.
+        let cli_neither = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--equal-sat",
+            "500000",
+        ])
+        .unwrap();
+        match cli_neither.command {
+            TakerCommand::Coinjoin(args) => {
+                let err = args.resolve_transport().unwrap_err();
+                assert!(err.to_string().contains("exactly one"));
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
         }
     }
 }

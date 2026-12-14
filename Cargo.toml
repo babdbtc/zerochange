@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/zerochange-proto",
-    "crates/zerochange-btc",
-    "crates/zerochange-core",
-    "crates/zerochange-cli",
+    "zerochange-proto",
+    "zerochange-btc",
+    "zerochange-core",
+    "zerochange-cli",
 ]
 
 [profile.release]
@@ -25,9 +25,9 @@ licash-hub = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e82
 licash-wallet = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
 licash-transport = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
 
-zerochange-proto = { path = "crates/zerochange-proto" }
-zerochange-btc = { path = "crates/zerochange-btc" }
-zerochange-core = { path = "crates/zerochange-core" }
+zerochange-proto = { path = "zerochange-proto" }
+zerochange-btc = { path = "zerochange-btc" }
+zerochange-core = { path = "zerochange-core" }
 
 bitcoin = { version = "=0.32.102", default-features = false, features = ["std", "rand-std", "serde"] }
 k256 = { version = "0.13", features = ["schnorr", "ecdh", "arithmetic"] }
@@ -48,3 +48,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tempfile = "3.27"
 uuid = { version = "1", features = ["v4"] }
+futures-util = "0.3"
+nostr = { version = "0.45.7", default-features = false, features = ["std", "os-rng", "nip44", "nip59"] }
+nostr-sdk = "0.45.6"
