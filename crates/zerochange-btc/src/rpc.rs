@@ -1,0 +1,918 @@
+//! Bitcoin Core JSON-RPC backend implementing [`BitcoinBackend`].
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
+use bitcoin::block::Header;
+use bitcoin::consensus;
+use bitcoin::{Address, Amount, BlockHash, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid};
+use licash::chain::Checkpoint;
+use licash::spend::ChainProfile;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::{BitcoinBackend, BtcError, ChainTip, WalletUtxo};
+
+/// Parsed components of a Bitcoin Core RPC URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedRpcUrl {
+    /// Sanitized HTTP(S) endpoint without credentials (`http://host:port[/path]`).
+    pub endpoint: String,
+    /// Optional `Authorization: Basic ...` header value.
+    pub auth_header: Option<String>,
+}
+
+/// Parse an RPC URL of the form `http[s]://[user[:pass]@]host[:port][/wallet/name]`.
+pub(crate) fn parse_rpc_url(raw: &str) -> Result<ParsedRpcUrl, BtcError> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        return Err(BtcError::InvalidUrl(format!(
+            "URL must start with http:// or https://: {trimmed}"
+        )));
+    };
+
+    if rest.is_empty() {
+        return Err(BtcError::InvalidUrl("missing host in RPC URL".into()));
+    }
+
+    // Split authority and path at the first '/'.
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    if authority.is_empty() {
+        return Err(BtcError::InvalidUrl("empty authority in RPC URL".into()));
+    }
+
+    // Split optional userinfo@hostport using the last '@' in authority so passwords
+    // containing literal '@' still parse if unencoded.
+    let (userinfo, hostport) = match authority.rfind('@') {
+        Some(idx) => (Some(&authority[..idx]), &authority[idx + 1..]),
+        None => (None, authority),
+    };
+
+    validate_hostport(hostport)?;
+
+    let auth_header = match userinfo {
+        Some(info) => {
+            let (raw_user, raw_pass) = match info.find(':') {
+                Some(idx) => (&info[..idx], &info[idx + 1..]),
+                None => (info, ""),
+            };
+            let user = percent_decode(raw_user)?;
+            let pass = percent_decode(raw_pass)?;
+            let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
+            Some(format!("Basic {encoded}"))
+        }
+        None => None,
+    };
+
+    Ok(ParsedRpcUrl {
+        endpoint: format!("{scheme}://{hostport}{path}"),
+        auth_header,
+    })
+}
+
+fn validate_hostport(hostport: &str) -> Result<(), BtcError> {
+    if hostport.is_empty() {
+        return Err(BtcError::InvalidUrl("missing host in RPC URL".into()));
+    }
+    if hostport.starts_with('[') {
+        // IPv6 literal: [::1] or [::1]:18443
+        let close = hostport
+            .find(']')
+            .ok_or_else(|| BtcError::InvalidUrl("unclosed IPv6 host bracket".into()))?;
+        if close <= 1 {
+            return Err(BtcError::InvalidUrl("empty IPv6 host".into()));
+        }
+        let after = &hostport[close + 1..];
+        if !after.is_empty() {
+            let port_str = after
+                .strip_prefix(':')
+                .ok_or_else(|| BtcError::InvalidUrl(format!("invalid host/port: {hostport}")))?;
+            parse_port(port_str)?;
+        }
+        return Ok(());
+    }
+
+    let (host, port_opt) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return Err(BtcError::InvalidUrl(format!("invalid host: {hostport}")));
+    }
+    if let Some(port_str) = port_opt {
+        parse_port(port_str)?;
+    }
+    Ok(())
+}
+
+fn parse_port(port_str: &str) -> Result<u16, BtcError> {
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| BtcError::InvalidUrl(format!("invalid port: {port_str}")))?;
+    if port == 0 {
+        return Err(BtcError::InvalidUrl("port cannot be 0".into()));
+    }
+    Ok(port)
+}
+
+fn percent_decode(input: &str) -> Result<String, BtcError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(BtcError::InvalidUrl(
+                    "truncated percent-encoding in RPC URL".into(),
+                ));
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| BtcError::InvalidUrl("invalid UTF-8 in RPC URL credentials".into()))
+}
+
+fn hex_nibble(b: u8) -> Result<u8, BtcError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(BtcError::InvalidUrl(
+            "invalid hex escape in RPC URL credentials".into(),
+        )),
+    }
+}
+
+/// Verbose block header info returned by Bitcoin Core's `getblockheader <hash> true`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockHeaderInfo {
+    pub hash: String,
+    pub confirmations: i64,
+    pub height: u32,
+    pub version: i32,
+    pub merkleroot: String,
+    pub time: u32,
+    pub mediantime: u32,
+    pub nonce: u32,
+    pub bits: String,
+    pub chainwork: String,
+    #[serde(default)]
+    pub previousblockhash: Option<String>,
+    #[serde(default)]
+    pub nextblockhash: Option<String>,
+}
+
+/// Bitcoin Core JSON-RPC backend.
+pub struct CoreRpcBackend {
+    client: reqwest::Client,
+    endpoint: String,
+    auth_header: Option<String>,
+    network: Network,
+    profile: ChainProfile,
+    next_id: AtomicU64,
+}
+
+impl fmt::Debug for CoreRpcBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreRpcBackend")
+            .field("endpoint", &self.endpoint)
+            .field("has_auth", &self.auth_header.is_some())
+            .field("network", &self.network)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct RpcResponse<T> {
+    result: Option<T>,
+    error: Option<RpcErrorObj>,
+}
+
+#[derive(Deserialize)]
+struct RpcErrorObj {
+    code: i64,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct RpcUnspent {
+    txid: String,
+    vout: u32,
+    #[serde(rename = "scriptPubKey")]
+    script_pub_key: String,
+    amount: f64,
+    confirmations: u32,
+    #[serde(default)]
+    spendable: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RpcTxOut {
+    value: f64,
+    #[serde(rename = "scriptPubKey")]
+    script_pub_key: RpcScriptPubKey,
+}
+
+#[derive(Deserialize)]
+struct RpcScriptPubKey {
+    hex: String,
+}
+
+#[derive(Deserialize)]
+struct RpcWalletProcessPsbt {
+    psbt: String,
+    #[allow(dead_code)]
+    complete: bool,
+}
+
+impl CoreRpcBackend {
+    /// Construct a new Bitcoin Core RPC client.
+    ///
+    /// Accepts URLs such as `http://user:pass@127.0.0.1:18443` or
+    /// `http://user:pass@127.0.0.1:18443/wallet/zerochange`.
+    pub fn new(rpc_url: &str, network: Network, profile: ChainProfile) -> Result<Self, BtcError> {
+        let parsed = parse_rpc_url(rpc_url)?;
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+
+        Ok(Self {
+            client,
+            endpoint: parsed.endpoint,
+            auth_header: parsed.auth_header,
+            network,
+            profile,
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    /// Sanitized RPC endpoint URL (credentials stripped).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Configured Licash chain profile.
+    pub fn profile(&self) -> ChainProfile {
+        self.profile
+    }
+
+    /// Perform a raw JSON-RPC call whose `result` must be non-null.
+    async fn call<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T, BtcError> {
+        let opt = self.call_nullable::<T>(method, params).await?;
+        opt.ok_or_else(|| {
+            BtcError::Other(format!(
+                "Bitcoin Core RPC `{method}` returned unexpected null result"
+            ))
+        })
+    }
+
+    /// Perform a raw JSON-RPC call whose `result` may legitimately be `null`.
+    async fn call_nullable<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<T>, BtcError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(method, id, endpoint = %self.endpoint, "sending Bitcoin Core JSON-RPC request");
+        let body = json!({
+            "jsonrpc": "1.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+
+        let mut req = self.client.post(&self.endpoint).json(&body);
+        if let Some(auth) = &self.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+
+        let resp = req.send().await?;
+        let status = resp.status();
+        let bytes = resp.bytes().await?;
+
+        // Bitcoin Core returns HTTP 500 with a JSON-RPC error payload on RPC failures;
+        // attempt to decode the JSON-RPC envelope before falling back to HTTP status.
+        match serde_json::from_slice::<RpcResponse<T>>(&bytes) {
+            Ok(envelope) => {
+                if let Some(err) = envelope.error {
+                    return Err(BtcError::Rpc {
+                        code: err.code,
+                        message: err.message,
+                    });
+                }
+                if !status.is_success() {
+                    return Err(BtcError::Other(format!(
+                        "Bitcoin Core RPC `{method}` HTTP status {status}"
+                    )));
+                }
+                Ok(envelope.result)
+            }
+            Err(json_err) => {
+                if !status.is_success() {
+                    let snippet = String::from_utf8_lossy(&bytes);
+                    return Err(BtcError::Other(format!(
+                        "Bitcoin Core RPC `{method}` failed with HTTP {status}: {snippet}"
+                    )));
+                }
+                Err(BtcError::Json(json_err))
+            }
+        }
+    }
+
+    /// Call `getblockcount`.
+    pub async fn get_block_count(&self) -> Result<u32, BtcError> {
+        self.call("getblockcount", json!([])).await
+    }
+
+    /// Call `getblockhash`.
+    pub async fn get_block_hash(&self, height: u32) -> Result<BlockHash, BtcError> {
+        let hash_hex: String = self.call("getblockhash", json!([height])).await?;
+        BlockHash::from_str(&hash_hex)
+            .map_err(|e| BtcError::Other(format!("invalid block hash `{hash_hex}`: {e}")))
+    }
+
+    /// Call `getblockheader <hash> false` and decode the raw 80-byte block header.
+    pub async fn get_block_header(&self, hash: &BlockHash) -> Result<Header, BtcError> {
+        let raw_hex: String = self
+            .call("getblockheader", json!([hash.to_string(), false]))
+            .await?;
+        let raw = hex::decode(&raw_hex)?;
+        consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))
+    }
+
+    /// Call `getblockheader <hash> true` for verbose header metadata including `chainwork`.
+    pub async fn get_block_header_info(
+        &self,
+        hash: &BlockHash,
+    ) -> Result<BlockHeaderInfo, BtcError> {
+        self.call("getblockheader", json!([hash.to_string(), true]))
+            .await
+    }
+
+    async fn tip_impl(&self) -> Result<ChainTip, BtcError> {
+        let height = self.get_block_count().await?;
+        let hash = self.get_block_hash(height).await?;
+        Ok(ChainTip { height, hash })
+    }
+
+    async fn list_unspent_impl(&self, min_conf: u32) -> Result<Vec<WalletUtxo>, BtcError> {
+        let entries: Vec<RpcUnspent> = self.call("listunspent", json!([min_conf])).await?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if entry.spendable == Some(false) {
+                continue;
+            }
+            let txid = Txid::from_str(&entry.txid)
+                .map_err(|e| BtcError::Other(format!("invalid txid `{}`: {e}", entry.txid)))?;
+            let amount = Amount::from_btc(entry.amount)
+                .map_err(|e| BtcError::Other(format!("invalid BTC amount {}: {e}", entry.amount)))?;
+            let script_bytes = hex::decode(&entry.script_pub_key)?;
+            out.push(WalletUtxo {
+                outpoint: OutPoint::new(txid, entry.vout),
+                amount_sat: amount.to_sat(),
+                script_pubkey: ScriptBuf::from_bytes(script_bytes),
+                confirmations: entry.confirmations,
+                pubkey: None,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fresh_address_impl(&self) -> Result<Address, BtcError> {
+        let addr_str: String = self.call("getnewaddress", json!(["", "bech32"])).await?;
+        let unchecked = Address::from_str(&addr_str)
+            .map_err(|e| BtcError::Address(format!("invalid address `{addr_str}`: {e}")))?;
+        unchecked
+            .require_network(self.network)
+            .map_err(|e| BtcError::Address(e.to_string()))
+    }
+
+    async fn get_txout_impl(&self, outpoint: OutPoint) -> Result<Option<TxOut>, BtcError> {
+        let res: Option<RpcTxOut> = self
+            .call_nullable(
+                "gettxout",
+                json!([outpoint.txid.to_string(), outpoint.vout, true]),
+            )
+            .await?;
+        match res {
+            None => Ok(None),
+            Some(txout) => {
+                let value = Amount::from_btc(txout.value).map_err(|e| {
+                    BtcError::Other(format!("invalid txout BTC value {}: {e}", txout.value))
+                })?;
+                let script_bytes = hex::decode(&txout.script_pub_key.hex)?;
+                Ok(Some(TxOut {
+                    value,
+                    script_pubkey: ScriptBuf::from_bytes(script_bytes),
+                }))
+            }
+        }
+    }
+
+    async fn sign_psbt_impl(&self, psbt: &Psbt) -> Result<Psbt, BtcError> {
+        let psbt_b64 = BASE64_STANDARD.encode(psbt.serialize());
+        // Pass finalize=false so partial_sigs remain intact for multi-party PSBTs.
+        let processed: RpcWalletProcessPsbt = self
+            .call(
+                "walletprocesspsbt",
+                json!([psbt_b64, true, "ALL", true, false]),
+            )
+            .await?;
+        let raw = BASE64_STANDARD.decode(&processed.psbt)?;
+        Psbt::deserialize(&raw).map_err(|e| BtcError::Psbt(e.to_string()))
+    }
+
+    async fn broadcast_impl(&self, tx: &Transaction) -> Result<Txid, BtcError> {
+        let tx_hex = consensus::encode::serialize_hex(tx);
+        let txid_str: String = self.call("sendrawtransaction", json!([tx_hex])).await?;
+        Txid::from_str(&txid_str)
+            .map_err(|e| BtcError::Other(format!("invalid txid `{txid_str}`: {e}")))
+    }
+
+    async fn checkpoint_impl(&self, height: u32) -> Result<Checkpoint, BtcError> {
+        let start = height.saturating_sub(10);
+        let mut headers: Vec<Header> = Vec::with_capacity((height - start + 1) as usize);
+        let mut anchor_hash = None;
+
+        for h in start..=height {
+            let hash = self.get_block_hash(h).await?;
+            let header = self.get_block_header(&hash).await?;
+            if let Some(prev) = headers.last() {
+                if header.prev_blockhash != prev.block_hash() {
+                    return Err(BtcError::Checkpoint(
+                        "chain reorganized while building checkpoint; retry".into(),
+                    ));
+                }
+            }
+            headers.push(header);
+            if h == height {
+                anchor_hash = Some(hash);
+            }
+        }
+
+        let anchor_hash = anchor_hash.expect("range start..=height is non-empty");
+        let info = self.get_block_header_info(&anchor_hash).await?;
+        if info.height != height || info.confirmations < 1 {
+            return Err(BtcError::Checkpoint(format!(
+                "block {anchor_hash} is not active at height {height} (confirmations={})",
+                info.confirmations
+            )));
+        }
+        // Validate that chainwork hex returned by Bitcoin Core is well-formed.
+        let _chainwork = hex::decode(&info.chainwork).map_err(|e| {
+            BtcError::Checkpoint(format!("invalid chainwork hex `{}`: {e}", info.chainwork))
+        })?;
+
+        let period_start = match self.profile.retarget_interval() {
+            Some(interval) => {
+                let first_height = height - (height % interval);
+                let first_hash = self.get_block_hash(first_height).await?;
+                let first_header = self.get_block_header(&first_hash).await?;
+                Some(first_header.time)
+            }
+            None => None,
+        };
+
+        let anchor = *headers.last().expect("headers is non-empty");
+        let header_bytes: [u8; 80] = consensus::serialize(&anchor)
+            .try_into()
+            .map_err(|_| BtcError::Checkpoint("serialized header is not 80 bytes".into()))?;
+        let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
+
+        Checkpoint::new(self.profile, height, header_bytes, times, period_start)
+            .map_err(|e| BtcError::Checkpoint(format!("checkpoint at height {height}: {e}")))
+    }
+}
+
+impl BitcoinBackend for CoreRpcBackend {
+    fn network(&self) -> Network {
+        self.network
+    }
+
+    fn tip(&self) -> Pin<Box<dyn Future<Output = Result<ChainTip, BtcError>> + Send + '_>> {
+        Box::pin(self.tip_impl())
+    }
+
+    fn list_unspent(
+        &self,
+        min_conf: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WalletUtxo>, BtcError>> + Send + '_>> {
+        Box::pin(self.list_unspent_impl(min_conf))
+    }
+
+    fn fresh_address(&self) -> Pin<Box<dyn Future<Output = Result<Address, BtcError>> + Send + '_>> {
+        Box::pin(self.fresh_address_impl())
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(self.get_txout_impl(outpoint))
+    }
+
+    fn sign_psbt(
+        &self,
+        psbt: &Psbt,
+    ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
+        let psbt = psbt.clone();
+        Box::pin(async move { self.sign_psbt_impl(&psbt).await })
+    }
+
+    fn broadcast(
+        &self,
+        tx: &Transaction,
+    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+        let tx = tx.clone();
+        Box::pin(async move { self.broadcast_impl(&tx).await })
+    }
+
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+        Box::pin(self.checkpoint_impl(height))
+    }
+
+    fn secret_key_for_outpoint(
+        &self,
+        _outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<[u8; 32]>, BtcError>> + Send + '_>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SimChain;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parse_rpc_url_with_auth_and_wallet_path() {
+        let parsed = parse_rpc_url("http://user:pass@127.0.0.1:18443/wallet/zerochange").unwrap();
+        assert_eq!(parsed.endpoint, "http://127.0.0.1:18443/wallet/zerochange");
+        let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("user:pass"));
+        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[test]
+    fn parse_rpc_url_without_auth() {
+        let parsed = parse_rpc_url("http://127.0.0.1:18443").unwrap();
+        assert_eq!(parsed.endpoint, "http://127.0.0.1:18443");
+        assert_eq!(parsed.auth_header, None);
+    }
+
+    #[test]
+    fn parse_rpc_url_https_and_percent_encoded_credentials() {
+        let parsed =
+            parse_rpc_url("https://alice%3A1:p%40ss%2Fword@node.example.com:8332/wallet/main")
+                .unwrap();
+        assert_eq!(parsed.endpoint, "https://node.example.com:8332/wallet/main");
+        let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("alice:1:p@ss/word"));
+        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[test]
+    fn parse_rpc_url_ipv6_and_user_without_password() {
+        let parsed = parse_rpc_url("http://rpcuser@[::1]:18443/wallet/test").unwrap();
+        assert_eq!(parsed.endpoint, "http://[::1]:18443/wallet/test");
+        let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("rpcuser:"));
+        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+    }
+
+    #[test]
+    fn parse_rpc_url_rejects_malformed_inputs() {
+        for bad in [
+            "",
+            "ftp://127.0.0.1:18443",
+            "127.0.0.1:18443",
+            "http://",
+            "http://user:pass@",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:notaport",
+            "http://[::1:18443",
+            "http://user:pass%2@127.0.0.1:18443",
+        ] {
+            assert!(
+                matches!(parse_rpc_url(bad), Err(BtcError::InvalidUrl(_))),
+                "expected InvalidUrl for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn core_rpc_backend_new_and_debug_redacts_credentials() {
+        let backend = CoreRpcBackend::new(
+            "http://alice:supersecret@127.0.0.1:18443/wallet/cj",
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+
+        assert_eq!(backend.network(), Network::Regtest);
+        assert_eq!(backend.profile(), ChainProfile::Core30DefaultRegtest);
+        assert_eq!(backend.endpoint(), "http://127.0.0.1:18443/wallet/cj");
+
+        let dbg = format!("{backend:?}");
+        assert!(dbg.contains("127.0.0.1:18443/wallet/cj"));
+        assert!(!dbg.contains("supersecret"));
+        assert!(!dbg.contains("alice"));
+    }
+
+    /// Minimal HTTP/1.1 mock JSON-RPC responder to test `CoreRpcBackend` wire protocol.
+    async fn spawn_mock_rpc_server<F>(handler: F) -> String
+    where
+        F: Fn(&str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = std::sync::Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let mut filled = 0usize;
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+
+                    let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+
+                    while filled < header_end + content_len {
+                        let n = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+
+                    let req_json: Value =
+                        serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
+                    let (status, resp_json) = handler(&headers_str, &req_json);
+                    let resp_body = serde_json::to_vec(&resp_json).unwrap();
+                    let status_text = if status == 200 { "OK" } else { "Internal Server Error" };
+                    let http = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        format!("http://rpcuser:rpcpass@{addr}/wallet/test")
+    }
+
+    #[tokio::test]
+    async fn core_rpc_backend_wire_roundtrip_and_checkpoint() {
+        let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        sim.mine(3);
+        let blocks = sim.blocks_from(0);
+        let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("rpcuser:rpcpass"));
+        let sample_wallet = sim.new_wallet("sample");
+        let sample_addr = sample_wallet.new_address();
+
+        let blocks_clone = blocks.clone();
+        let addr_clone = sample_addr.clone();
+        let url = spawn_mock_rpc_server(move |headers, req| {
+            assert!(
+                headers
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case(&format!("authorization: {expected_auth}"))),
+                "missing/wrong Basic auth header in: {headers}"
+            );
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            let id = req["id"].clone();
+
+            match method {
+                "getblockcount" => (200, json!({"result": 3, "error": null, "id": id})),
+                "getblockhash" => {
+                    let h = params[0].as_u64().unwrap() as usize;
+                    let hash = blocks_clone[h].1.block_hash().to_string();
+                    (200, json!({"result": hash, "error": null, "id": id}))
+                }
+                "getblockheader" => {
+                    let hash_str = params[0].as_str().unwrap();
+                    let verbose = params[1].as_bool().unwrap();
+                    let (h, blk) = blocks_clone
+                        .iter()
+                        .find(|(_, b)| b.block_hash().to_string() == hash_str)
+                        .unwrap();
+                    if verbose {
+                        (
+                            200,
+                            json!({
+                                "result": {
+                                    "hash": hash_str,
+                                    "confirmations": (blocks_clone.len() as i64) - (*h as i64),
+                                    "height": h,
+                                    "version": blk.header.version.to_consensus(),
+                                    "merkleroot": blk.header.merkle_root.to_string(),
+                                    "time": blk.header.time,
+                                    "mediantime": blk.header.time,
+                                    "nonce": blk.header.nonce,
+                                    "bits": format!("{:08x}", blk.header.bits.to_consensus()),
+                                    "chainwork": "0000000000000000000000000000000000000000000000000000000000000008"
+                                },
+                                "error": null,
+                                "id": id
+                            }),
+                        )
+                    } else {
+                        let raw_hex = hex::encode(consensus::serialize(&blk.header));
+                        (200, json!({"result": raw_hex, "error": null, "id": id}))
+                    }
+                }
+                "getnewaddress" => {
+                    assert_eq!(params[1].as_str(), Some("bech32"));
+                    (
+                        200,
+                        json!({"result": addr_clone.to_string(), "error": null, "id": id}),
+                    )
+                }
+                "gettxout" => {
+                    let vout = params[1].as_u64().unwrap();
+                    if vout == 99 {
+                        (200, json!({"result": null, "error": null, "id": id}))
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "result": {
+                                    "value": 0.001,
+                                    "scriptPubKey": {
+                                        "hex": hex::encode(addr_clone.script_pubkey().as_bytes())
+                                    }
+                                },
+                                "error": null,
+                                "id": id
+                            }),
+                        )
+                    }
+                }
+                "listunspent" => {
+                    assert_eq!(params[0].as_u64(), Some(1));
+                    (
+                        200,
+                        json!({
+                            "result": [
+                                {
+                                    "txid": "0000000000000000000000000000000000000000000000000000000000000001",
+                                    "vout": 0,
+                                    "scriptPubKey": hex::encode(addr_clone.script_pubkey().as_bytes()),
+                                    "amount": 0.0025,
+                                    "confirmations": 3,
+                                    "spendable": true
+                                },
+                                {
+                                    "txid": "0000000000000000000000000000000000000000000000000000000000000002",
+                                    "vout": 1,
+                                    "scriptPubKey": hex::encode(addr_clone.script_pubkey().as_bytes()),
+                                    "amount": 0.5,
+                                    "confirmations": 10,
+                                    "spendable": false
+                                }
+                            ],
+                            "error": null,
+                            "id": id
+                        }),
+                    )
+                }
+                "walletprocesspsbt" => {
+                    let psbt_b64 = params[0].as_str().unwrap();
+                    assert_eq!(params[1].as_bool(), Some(true));
+                    assert_eq!(params[2].as_str(), Some("ALL"));
+                    (
+                        200,
+                        json!({
+                            "result": {
+                                "psbt": psbt_b64,
+                                "complete": false
+                            },
+                            "error": null,
+                            "id": id
+                        }),
+                    )
+                }
+                "sendrawtransaction" => (
+                    500,
+                    json!({
+                        "result": null,
+                        "error": {"code": -25, "message": "bad-txns-inputs-missingorspent"},
+                        "id": id
+                    }),
+                ),
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+
+        let rpc = CoreRpcBackend::new(&url, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+            .unwrap();
+
+        let tip = rpc.tip().await.unwrap();
+        assert_eq!(tip.height, 3);
+        assert_eq!(tip.hash, blocks[3].1.block_hash());
+
+        let addr = rpc.fresh_address().await.unwrap();
+        assert_eq!(addr, sample_addr);
+
+        let missing = rpc
+            .get_txout(OutPoint::new(Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap(), 99))
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+
+        let present = rpc
+            .get_txout(OutPoint::new(Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap(), 0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(present.value, Amount::from_sat(100_000));
+        assert_eq!(present.script_pubkey, sample_addr.script_pubkey());
+
+        let rpc_cp = rpc.checkpoint(3).await.unwrap();
+        let sim_cp = sim.checkpoint(3).unwrap();
+        assert_eq!(rpc_cp.commitment(), sim_cp.commitment());
+
+        let unspent = rpc.list_unspent(1).await.unwrap();
+        assert_eq!(unspent.len(), 1);
+        assert_eq!(unspent[0].amount_sat, 250_000);
+        assert_eq!(unspent[0].confirmations, 3);
+        assert_eq!(unspent[0].script_pubkey, sample_addr.script_pubkey());
+
+        let empty_tx = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![],
+        };
+        let psbt = Psbt::from_unsigned_tx(empty_tx.clone()).unwrap();
+        let processed = rpc.sign_psbt(&psbt).await.unwrap();
+        assert_eq!(processed.serialize(), psbt.serialize());
+
+        // Verify JSON-RPC error decoding from HTTP 500 body.
+        let err = rpc.broadcast(&empty_tx).await.unwrap_err();
+        assert!(matches!(err, BtcError::Rpc { code: -25, .. }));
+
+        assert_eq!(
+            rpc.secret_key_for_outpoint(OutPoint::null()).await.unwrap(),
+            None
+        );
+    }
+}

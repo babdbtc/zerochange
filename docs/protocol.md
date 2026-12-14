@@ -1,0 +1,150 @@
+# Protocol
+
+This document describes the `zerochange` round protocol, accounting rules,
+anti-snooping proofs, and wire messages. Where this document and the code
+differ, the code is authoritative.
+
+## Accounting
+
+A round has equal output denomination $E \ge 546$ sat, target miner fee $M$,
+taker input total $U_T$, and $N \in [1, 63]$ makers.
+
+For each maker $i$:
+- Input total $U_i \ge E$
+- Fee $F_i = \text{fee\_base}_i + \lceil E \cdot \text{fee\_ppm}_i / 10^6 \rceil$
+- Onchain excess $\Delta_i = U_i - E \ge 0$
+- Offchain Licash `tx-lock` payout $P_i = \Delta_i + F_i > 0$
+
+Outputs of the CoinJoin transaction `X`:
+- $N$ outputs of value $E$ to each maker's fresh `equal_address`
+- $1$ output of value $E$ to the taker's `equal_address` (or external recipient
+  address in spend-join / PayJoin)
+- At most $1$ taker residual output of value:
+
+$$C_T = \left(U_T + \sum_{i=1}^{N} \Delta_i\right) - E - M$$
+
+If $C_T \ge 546$ sat, a single output of $C_T$ is added to `taker.change_address`.
+If $0 \le C_T < 546$ sat, $C_T$ is absorbed into the miner fee and `X` has zero
+change outputs of any kind. If $C_T < 0$, construction fails before any lock is
+created.
+
+Inputs and outputs are shuffled prior to computing the canonical witness-stripped
+transaction bytes (`bitcoin::consensus::encode::serialize` with empty witnesses
+and empty `script_sig`s), which must parse cleanly under
+`licash::chain::Transaction::parse` and match `X.compute_txid()`.
+
+## PoDLE anti-snooping
+
+To limit free orderbook UTXO probing, makers with `require_podle: true` require
+a Proof of Discrete Log Equivalence (PoDLE) in `POST /v1/fill` bound to one of
+the taker's unspent P2WPKH UTXOs (`outpoint`, compressed pubkey $P = xG$):
+
+- Alternate generator $J$ derived deterministically via hash-and-increment on
+  `SHA256("zerochange/podle/J" || counter_be32)`
+- Commitment point $P_2 = xJ$ and commitment tag
+  $C = \text{SHA256}(\texttt{"zerochange/podle/commit"} \Vert P_2)$
+- Non-interactive Schnorr DLEQ proof $\mathrm{PK}\{x : P = xG \land P_2 = xJ\}$
+  with Fiat-Shamir challenge hashed over
+  `(round_id, outpoint, P, P_2, R_1, R_2)`
+
+A maker accepts a fill only if:
+1. The DLEQ proof verifies for `round_id`.
+2. $C$ is not already recorded in the maker's persistent `used_podle` table.
+3. `outpoint` is unspent on Bitcoin and its `scriptPubKey` equals the P2WPKH
+   script for $P$.
+
+Makers running with `--no-podle` advertise `require_podle: false` in
+`MakerOffer` and accept `podle: null` in `FillRequest` (for Core RPC wallets
+that do not expose raw private keys).
+
+## Round flow
+
+### 1. Offer (`GET /v1/offer`)
+
+Returns `MakerOffer`:
+
+```json
+{
+  "network": "mutinynet",
+  "hub": "https://hub.example",
+  "maker_id": "maker-1",
+  "min_equal_sat": 100000,
+  "max_equal_sat": 10000000,
+  "max_ecash_change_sat": 500000,
+  "fee_base_sat": 500,
+  "fee_ppm": 1000,
+  "min_depth": 6,
+  "max_expiry_blocks": 144,
+  "min_confirmations": 1,
+  "modes": ["coin_join", "pay_join"],
+  "require_podle": true
+}
+```
+
+`max_ecash_change_sat` is computed dynamically as:
+
+`configured_cap - hub_wallet_balance - reserved_unsigned_payouts - pending_owed_tx_locks`.
+
+### 2. Fill (`POST /v1/fill`)
+
+Taker sends `FillRequest { round_id, mode, hub, equal_sat, podle? }`.
+
+Maker prunes expired unsigned reservations, validates parameters and PoDLE,
+selects the smallest unreserved UTXO satisfying $U_i \ge E$ and
+$(U_i - E) + F_i \le \text{headroom}$, atomically persists the reservation
+(with `expires_at = now + reservation_ttl_secs`) and `used_podle` commitment to
+SQLite, and replies with:
+
+`MakerFillResponse { round_id, inputs, equal_address, licash_address_hex, excess_sat, fee_sat, abort_token }`.
+
+### 3. Lock and sign (`POST /v1/sign`)
+
+Taker builds `X`, calls `Wallet::lock_tx(hub, payees, stripped_tx, terms)` once
+for all makers, and sends `SignRequest { round_id, psbt_base64, tx_handover_hex, min_depth, expiry }`
+to all makers concurrently.
+
+Before signing, each maker checks:
+1. The round reservation exists, has not expired, and has not already been signed.
+2. Every offered maker input appears in `X` (and no unoffered inputs belonging
+   to the maker are spent).
+3. `equal_address` receives `equal_sat` and `X` has at least two outputs of
+   value `equal_sat` (in `coin_join` mode).
+4. `Wallet::accept_tx_lock(handover, TxExpected { txid, amount: excess + fee, min_depth, latest_expiry })`
+   succeeds.
+
+The maker persists `accepted_lock_id` to SQLite before signing its PSBT inputs
+and returning `SignResponse { round_id, partial_psbt_base64 }`.
+
+### 4. Abort (`POST /v1/abort`)
+
+Pre-sign cancellation takes `AbortRequest { round_id, abort_token, reason }`:
+- Invalid `abort_token` returns `403 Forbidden`.
+- Calling abort after `accepted_lock_id` is recorded returns `409 Conflict`
+  (signed UTXOs are never released until the `tx-lock` settles onchain).
+- Otherwise the reservation and UTXOs are freed immediately.
+
+### 5. Broadcast or conflict refund
+
+- Happy path: taker signs its inputs, merges and finalizes all P2WPKH witnesses,
+  and broadcasts `X`. Once buried at `depth`, makers settle via
+  `Wallet::follow_owed_tx_lock` (`Settled::Pay`) and the taker settles via
+  `Wallet::follow_lock` (`LockState::Paid`).
+- Post-lock failure: if any maker fails to sign, returns an invalid partial PSBT,
+  or if taker signing, finalization, or broadcast fails after `lock_tx`, the
+  taker builds and broadcasts a conflict transaction spending its first input
+  back to `taker.change_address`. Once buried at `depth`, the hub settles the
+  `tx-lock` as `Settled::Refund`.
+- Withholding: if neither `X` nor a conflict confirms by `expiry + depth`,
+  Licash's `tx-lock` rules settle `Settled::Pay` by default so the taker cannot
+  hold maker signatures for free.
+
+## Nostr orderbook mapping
+
+`MakerOffer` serializes directly as the `content` string of a replaceable Nostr
+event (`kind: 38340`, next to Licash's `kind: 38338` discovery events) with
+tags:
+
+- `["d", "<hub_url>"]`
+- `["network", "<bitcoin|mutinynet|signet|regtest>"]`
+- `["hub", "<hub_url>"]`
+- `["t", "zerochange-maker"]`

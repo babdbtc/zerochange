@@ -1,0 +1,19 @@
+[package]
+name = "zerochange-proto"
+description = "Protocol messages, PoDLE anti-snooping proofs, and changeless CoinJoin PSBT builder/verifier for ZeroChange"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+licash.workspace = true
+bitcoin.workspace = true
+k256.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+rand_core.workspace = true

@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zerochange-proto",
+    "crates/zerochange-btc",
+    "crates/zerochange-core",
+    "crates/zerochange-cli",
+]
+
+[profile.release]
+overflow-checks = true
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+licash = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+licash-api = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+licash-hub = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+licash-wallet = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+licash-transport = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+
+zerochange-proto = { path = "crates/zerochange-proto" }
+zerochange-btc = { path = "crates/zerochange-btc" }
+zerochange-core = { path = "crates/zerochange-core" }
+
+bitcoin = { version = "=0.32.102", default-features = false, features = ["std", "rand-std", "serde"] }
+k256 = { version = "0.13", features = ["schnorr", "ecdh", "arithmetic"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+base64 = "0.22"
+anyhow = "1"
+thiserror = "1"
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio = { version = "1.54", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "socks", "json"] }
+clap = { version = "4.6", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tempfile = "3.27"
+uuid = { version = "1", features = ["v4"] }
