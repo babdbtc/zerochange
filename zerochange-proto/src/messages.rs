@@ -75,8 +75,10 @@ pub enum ProtoError {
 pub enum RoundMode {
     /// Collaborative multi-party CoinJoin with equal outputs and zero maker change.
     CoinJoin,
-    /// Two-party changeless PayJoin where Taker pays a recipient and Maker absorbs excess via ecash.
+    /// Two-party changeless PayJoin where Taker pays a recipient and Maker absorbs excess (or tops up deficit) via ecash.
     PayJoin,
+    /// Reverse two-party changeless PayJoin where Maker absorbs Taker's on-chain excess into its UTXO and pays Taker via ecash.
+    ChangeSweep,
 }
 
 fn default_true() -> bool {
@@ -92,6 +94,9 @@ pub struct MakerOffer {
     pub min_equal_sat: u64,
     pub max_equal_sat: u64,
     pub max_ecash_change_sat: u64,
+    /// Maximum outgoing LiCash ecash (in satoshis) the Maker can pay in [`RoundMode::ChangeSweep`].
+    #[serde(default)]
+    pub max_ecash_spend_sat: u64,
     pub fee_base_sat: u64,
     pub fee_ppm: u64,
     pub min_depth: u32,
@@ -106,7 +111,13 @@ impl MakerOffer {
     /// Computes the Maker's fee in satoshis for a round of denomination `equal_sat`:
     /// `fee_base_sat + ceil(equal_sat * fee_ppm / 1_000_000)`.
     pub fn fee_for(&self, equal_sat: u64) -> u64 {
-        let proportional = u128::from(equal_sat)
+        self.fee_for_delta(equal_sat)
+    }
+
+    /// Computes the Maker's fee in satoshis for a bidirectional PayJoin delta `delta_sat`:
+    /// `fee_base_sat + ceil(delta_sat * fee_ppm / 1_000_000)`.
+    pub fn fee_for_delta(&self, delta_sat: u64) -> u64 {
+        let proportional = u128::from(delta_sat)
             .saturating_mul(u128::from(self.fee_ppm))
             .div_ceil(1_000_000);
         let total = u128::from(self.fee_base_sat).saturating_add(proportional);
@@ -167,6 +178,12 @@ pub struct FillRequest {
     pub mode: RoundMode,
     pub hub: String,
     pub equal_sat: u64,
+    /// Optional target on-chain delta in satoshis for bidirectional zero-change PayJoin:
+    /// - `None` for `CoinJoin` or legacy `PayJoin`.
+    /// - `Some(delta_sat)` in `PayJoin` (TopUp): exact on-chain deficit the Maker covers by shrinking its UTXO (`maker_output = sum(U_M) - delta_sat`).
+    /// - `Some(delta_sat)` in `ChangeSweep`: exact Taker on-chain excess the Maker absorbs by growing its UTXO (`maker_output = sum(U_M) + delta_sat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_delta_sat: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub podle: Option<PodleProof>,
 }
@@ -177,6 +194,9 @@ pub struct MakerFillResponse {
     pub round_id: String,
     pub inputs: Vec<UtxoRef>,
     pub equal_address: String,
+    /// Explicit Maker on-chain output amount in satoshis; `None` falls back to `equal_sat` for backwards compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_output_sat: Option<u64>,
     pub licash_address_hex: String,
     pub excess_sat: u64,
     pub fee_sat: u64,
@@ -233,6 +253,57 @@ pub struct AbortResponse {
     pub released: bool,
 }
 
+/// Change-Sweep step 2 request: Taker sends the unsigned 2-output PayJoin PSBT and its LiCash
+/// recipient address so the Maker can lock ecash (`tx-lock`) paying the Taker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepLockRequest {
+    pub round_id: String,
+    pub psbt_base64: String,
+    pub taker_licash_address_hex: String,
+    pub min_depth: u32,
+    pub expiry: u32,
+}
+
+impl SweepLockRequest {
+    /// Decodes the 99-byte hex-encoded Taker LiCash recipient address.
+    pub fn taker_licash_address(&self) -> Result<LicashAddress, ProtoError> {
+        let bytes = hex::decode(&self.taker_licash_address_hex).map_err(|source| {
+            ProtoError::InvalidHex {
+                field: "taker_licash_address_hex",
+                source,
+            }
+        })?;
+        LicashAddress::from_bytes(&bytes)
+            .map_err(|err| ProtoError::InvalidLicashAddress(err.to_string()))
+    }
+}
+
+/// Change-Sweep step 2 response: Maker returns the certified LiCash `TxHandover` paying the Taker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepLockResponse {
+    pub round_id: String,
+    pub tx_handover_hex: String,
+    pub min_depth: u32,
+    pub expiry: u32,
+}
+
+/// Change-Sweep step 3 request: after accepting the Maker's `tx-lock`, Taker signs its inputs
+/// and sends the partially signed PSBT back to the Maker for finalization and broadcast.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepFinalizeRequest {
+    pub round_id: String,
+    pub partial_psbt_base64: String,
+}
+
+/// Change-Sweep step 3 response: Maker signs its inputs, merges, finalizes, broadcasts, and
+/// returns the resulting transaction ID and hex-encoded final transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepFinalizeResponse {
+    pub round_id: String,
+    pub txid: String,
+    pub tx_hex: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,21 +318,29 @@ mod tests {
             min_equal_sat: 10_000,
             max_equal_sat: 1_000_000,
             max_ecash_change_sat: 500_000,
+            max_ecash_spend_sat: 250_000,
             fee_base_sat: 100,
             fee_ppm: 1_000, // 0.1%
             min_depth: 2,
             max_expiry_blocks: 144,
             min_confirmations: 1,
-            modes: vec![RoundMode::CoinJoin, RoundMode::PayJoin],
+            modes: vec![
+                RoundMode::CoinJoin,
+                RoundMode::PayJoin,
+                RoundMode::ChangeSweep,
+            ],
             require_podle: true,
         };
 
         // Exact division: 100 + ceil(100_000 * 1_000 / 1_000_000) = 200
         assert_eq!(offer.fee_for(100_000), 200);
+        assert_eq!(offer.fee_for_delta(100_000), 200);
         // Ceiling division: 100 + ceil(100_001 * 1_000 / 1_000_000) = 201
         assert_eq!(offer.fee_for(100_001), 201);
-        // Zero equal_sat still charges base fee
+        assert_eq!(offer.fee_for_delta(100_001), 201);
+        // Zero equal_sat / delta_sat still charges base fee
         assert_eq!(offer.fee_for(0), 100);
+        assert_eq!(offer.fee_for_delta(0), 100);
 
         // Large values use u128 math and saturate rather than overflowing/panicking
         let huge = MakerOffer {
@@ -271,6 +350,7 @@ mod tests {
         };
         assert_eq!(huge.fee_for(1_000_000_000_000), 500_000_000_050);
         assert_eq!(huge.fee_for(u64::MAX), 9_223_372_036_854_775_858);
+        assert_eq!(huge.fee_for_delta(u64::MAX), 9_223_372_036_854_775_858);
 
         // Nostr tags match kind 38340 spec
         assert_eq!(NOSTR_OFFER_KIND, 38340);
@@ -290,12 +370,20 @@ mod tests {
         assert_eq!(serde_json::to_string(&RoundMode::CoinJoin).unwrap(), "\"coin_join\"");
         assert_eq!(serde_json::to_string(&RoundMode::PayJoin).unwrap(), "\"pay_join\"");
         assert_eq!(
+            serde_json::to_string(&RoundMode::ChangeSweep).unwrap(),
+            "\"change_sweep\""
+        );
+        assert_eq!(
             serde_json::from_str::<RoundMode>("\"coin_join\"").unwrap(),
             RoundMode::CoinJoin
         );
         assert_eq!(
             serde_json::from_str::<RoundMode>("\"pay_join\"").unwrap(),
             RoundMode::PayJoin
+        );
+        assert_eq!(
+            serde_json::from_str::<RoundMode>("\"change_sweep\"").unwrap(),
+            RoundMode::ChangeSweep
         );
     }
 
@@ -324,6 +412,7 @@ mod tests {
             round_id: "round-1".into(),
             inputs: vec![utxo],
             equal_address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".into(),
+            maker_output_sat: None,
             licash_address_hex: hex::encode(addr.to_bytes()),
             excess_sat: 12_345,
             fee_sat: 255,
@@ -331,6 +420,148 @@ mod tests {
         };
         assert_eq!(fill.total_payout_sat(), 12_600);
         assert_eq!(fill.licash_address().unwrap(), addr);
+    }
+
+    #[test]
+    fn backwards_compatible_serde_and_sweep_wire_roundtrips() {
+        // Legacy MakerOffer JSON without `max_ecash_spend_sat` or `require_podle` defaults cleanly.
+        let legacy_offer_json = r#"{
+            "network": "regtest",
+            "hub": "https://hub.example",
+            "maker_id": "maker-legacy",
+            "min_equal_sat": 10000,
+            "max_equal_sat": 1000000,
+            "max_ecash_change_sat": 500000,
+            "fee_base_sat": 100,
+            "fee_ppm": 500,
+            "min_depth": 2,
+            "max_expiry_blocks": 144,
+            "min_confirmations": 1,
+            "modes": ["coin_join", "pay_join"]
+        }"#;
+        let parsed_offer: MakerOffer = serde_json::from_str(legacy_offer_json).unwrap();
+        assert_eq!(parsed_offer.max_ecash_spend_sat, 0);
+        assert!(parsed_offer.require_podle);
+
+        // FillRequest omits `target_delta_sat` and `podle` when None; parses legacy JSON without them.
+        let req_none = FillRequest {
+            round_id: "r1".into(),
+            mode: RoundMode::CoinJoin,
+            hub: "https://hub.example".into(),
+            equal_sat: 50_000,
+            target_delta_sat: None,
+            podle: None,
+        };
+        let req_none_json = serde_json::to_string(&req_none).unwrap();
+        assert!(!req_none_json.contains("target_delta_sat"));
+        assert!(!req_none_json.contains("podle"));
+        assert_eq!(serde_json::from_str::<FillRequest>(&req_none_json).unwrap(), req_none);
+
+        let req_sweep = FillRequest {
+            round_id: "r2".into(),
+            mode: RoundMode::ChangeSweep,
+            hub: "https://hub.example".into(),
+            equal_sat: 0,
+            target_delta_sat: Some(42_000),
+            podle: None,
+        };
+        let req_sweep_json = serde_json::to_string(&req_sweep).unwrap();
+        assert!(req_sweep_json.contains("\"change_sweep\""));
+        assert!(req_sweep_json.contains("\"target_delta_sat\":42000"));
+        assert_eq!(serde_json::from_str::<FillRequest>(&req_sweep_json).unwrap(), req_sweep);
+
+        // MakerFillResponse omits `maker_output_sat` when None and parses legacy JSON without it.
+        let fill_none = MakerFillResponse {
+            round_id: "r1".into(),
+            inputs: vec![],
+            equal_address: "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".into(),
+            maker_output_sat: None,
+            licash_address_hex: "00".into(),
+            excess_sat: 1_000,
+            fee_sat: 100,
+            abort_token: "tok".into(),
+        };
+        let fill_none_json = serde_json::to_string(&fill_none).unwrap();
+        assert!(!fill_none_json.contains("maker_output_sat"));
+        assert_eq!(
+            serde_json::from_str::<MakerFillResponse>(&fill_none_json).unwrap(),
+            fill_none
+        );
+
+        let fill_some = MakerFillResponse {
+            maker_output_sat: Some(142_000),
+            ..fill_none
+        };
+        let fill_some_json = serde_json::to_string(&fill_some).unwrap();
+        assert!(fill_some_json.contains("\"maker_output_sat\":142000"));
+        assert_eq!(
+            serde_json::from_str::<MakerFillResponse>(&fill_some_json).unwrap(),
+            fill_some
+        );
+
+        // Sweep wire structs roundtrip + taker_licash_address helper.
+        let owner = OwnerKeys::from_seed(&[19u8; 32]).unwrap();
+        let addr = owner.address();
+        let lock_req = SweepLockRequest {
+            round_id: "r-sweep".into(),
+            psbt_base64: "cHNidP8=".into(),
+            taker_licash_address_hex: hex::encode(addr.to_bytes()),
+            min_depth: 2,
+            expiry: 144,
+        };
+        assert_eq!(lock_req.taker_licash_address().unwrap(), addr);
+        let lock_req_rt: SweepLockRequest =
+            serde_json::from_str(&serde_json::to_string(&lock_req).unwrap()).unwrap();
+        assert_eq!(lock_req_rt, lock_req);
+
+        let bad_lock_req = SweepLockRequest {
+            taker_licash_address_hex: "not-hex!".into(),
+            ..lock_req
+        };
+        assert!(matches!(
+            bad_lock_req.taker_licash_address(),
+            Err(ProtoError::InvalidHex {
+                field: "taker_licash_address_hex",
+                ..
+            })
+        ));
+
+        let lock_resp = SweepLockResponse {
+            round_id: "r-sweep".into(),
+            tx_handover_hex: "deadbeef".into(),
+            min_depth: 2,
+            expiry: 144,
+        };
+        assert_eq!(
+            serde_json::from_str::<SweepLockResponse>(&serde_json::to_string(&lock_resp).unwrap())
+                .unwrap(),
+            lock_resp
+        );
+
+        let fin_req = SweepFinalizeRequest {
+            round_id: "r-sweep".into(),
+            partial_psbt_base64: "cHNidP8=".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<SweepFinalizeRequest>(
+                &serde_json::to_string(&fin_req).unwrap()
+            )
+            .unwrap(),
+            fin_req
+        );
+
+        let fin_resp = SweepFinalizeResponse {
+            round_id: "r-sweep".into(),
+            txid: "11".repeat(32),
+            tx_hex: "02000000".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<SweepFinalizeResponse>(
+                &serde_json::to_string(&fin_resp).unwrap()
+            )
+            .unwrap(),
+            fin_resp
+        );
     }
 }
 

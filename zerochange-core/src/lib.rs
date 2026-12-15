@@ -8,9 +8,13 @@ use thiserror::Error;
 use zerochange_btc::BtcError;
 use zerochange_proto::ProtoError;
 
-pub use maker::{HeadroomContext, HeadroomProvider, MakerConfig, MakerReject, MakerService, StaticCapHeadroom};
+pub use maker::{
+    HeadroomContext, HeadroomProvider, MakerConfig, MakerReject, MakerService, OutgoingSweepAction,
+    OutgoingSweepRecord, OutgoingSweepState, OutgoingSweepUpdate, StaticCapHeadroom,
+};
 pub use taker::{
-    CoinJoinOutcome, PersistedTakerRound, RecoveredRound, RecoveryAction, RoundConfig, TakerClient,
+    CoinJoinOutcome, PayJoinConfig, PayJoinDirectionPreference, PayJoinOutcome,
+    PersistedTakerRound, RecoveredRound, RecoveryAction, RoundConfig, TakerClient,
     TakerRoundState, TakerStore,
 };
 pub use transport::http::{maker_router, HttpRoundSession, HttpTransport, DEFAULT_HTTP_TIMEOUT};

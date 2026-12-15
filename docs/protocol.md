@@ -6,6 +6,29 @@ differ, the code is authoritative.
 
 ## Accounting
 
+### Bidirectional Zero-Change 2-Party PayJoin (`change_sweep` and `pay_join` Top-Up)
+
+A taker paying recipient amount $P \ge 546$ sat with taker input total $U_T$ and
+miner fee $M$ pairs with a single maker bringing input total $U_M$:
+
+- **Change-Sweep (`mode = "change_sweep"`, Maker → Taker `tx-lock`)**:
+  Used when $U_T > P + M$. Let taker excess $\Delta_T = U_T - P - M > F_M$,
+  where $F_M = \text{fee\_base} + \lceil \Delta_T \cdot \text{fee\_ppm} / 10^6 \rceil$.
+  - Onchain outputs (strictly 2 outputs, **zero change for either party**):
+    - Recipient receives $P$
+    - Maker receives $E_M = U_M + \Delta_T$
+  - Offchain `tx-lock` (funded by **Maker** to **Taker**): $P_{\text{offchain}} = \Delta_T - F_M > 0$.
+
+- **Top-Up (`mode = "pay_join"` with `target_delta_sat = Some(Δ)`, Taker → Maker `tx-lock`)**:
+  Used when $U_T < P + M$. Let deficit $\Delta = (P + M) - U_T > 0$ with
+  $U_M - \Delta \ge 546$ sat and $F_M = \text{fee\_base} + \lceil \Delta \cdot \text{fee\_ppm} / 10^6 \rceil$.
+  - Onchain outputs (strictly 2 outputs, **zero change for either party**):
+    - Recipient receives $P$
+    - Maker receives $E_M = U_M - \Delta$
+  - Offchain `tx-lock` (funded by **Taker** to **Maker**): $P_{\text{offchain}} = \Delta + F_M > 0$.
+
+### Changeless Multi-Maker CoinJoin (`mode = "coin_join"`)
+
 A round has equal output denomination $E \ge 546$ sat, target miner fee $M$,
 taker input total $U_T$, and $N \in [1, 63]$ makers.
 
@@ -72,31 +95,39 @@ Returns `MakerOffer`:
   "min_equal_sat": 100000,
   "max_equal_sat": 10000000,
   "max_ecash_change_sat": 500000,
+  "max_ecash_spend_sat": 250000,
   "fee_base_sat": 500,
   "fee_ppm": 1000,
   "min_depth": 6,
   "max_expiry_blocks": 144,
   "min_confirmations": 1,
-  "modes": ["coin_join", "pay_join"],
+  "modes": ["coin_join", "pay_join", "change_sweep"],
   "require_podle": true
 }
 ```
 
-`max_ecash_change_sat` is computed dynamically as:
+`max_ecash_change_sat` (incoming ecash capacity) is computed dynamically as:
 
-`configured_cap - hub_wallet_balance - reserved_unsigned_payouts - pending_owed_tx_locks`.
+`configured_cap - hub_wallet_balance - reserved_unsigned_incoming_payouts - pending_owed_tx_locks` (further bounded by live `licash-contracts` coverage when enabled).
+
+`max_ecash_spend_sat` (outgoing `change_sweep` ecash capacity) is computed dynamically as:
+
+`min(optional_spend_cap, hub_available_balance - reserved_unsigned_outgoing_payouts)`.
 
 ### 2. Fill (`POST /v1/fill`)
 
-Taker sends `FillRequest { round_id, mode, hub, equal_sat, podle? }`.
+Taker sends `FillRequest { round_id, mode, hub, equal_sat, target_delta_sat?, podle? }`.
 
 Maker prunes expired unsigned reservations, validates parameters and PoDLE,
-selects the smallest unreserved UTXO satisfying $U_i \ge E$ and
-$(U_i - E) + F_i \le \text{headroom}$, atomically persists the reservation
-(with `expires_at = now + reservation_ttl_secs`) and `used_podle` commitment to
-SQLite, and replies with:
+selects the smallest eligible unreserved P2WPKH UTXO:
+- `coin_join` / legacy `pay_join`: $U_i \ge E$ and $(U_i - E) + F_i \le \text{headroom}$ (`maker_output_sat = E`).
+- Zero-change `pay_join` Top-Up (`target_delta_sat = Some(Δ)`): $U_i \ge \Delta + 546$ and $\Delta + F_i \le \text{headroom}$ (`maker_output_sat = U_i - Δ`).
+- `change_sweep` (`target_delta_sat = Some(Δ_T)`): $\Delta_T > F_i$ and $\Delta_T - F_i \le \text{available\_ecash\_spend}$ (`maker_output_sat = U_i + Δ_T`).
 
-`MakerFillResponse { round_id, inputs, equal_address, licash_address_hex, excess_sat, fee_sat, abort_token }`.
+Maker atomically persists the reservation (with `expires_at = now + reservation_ttl_secs`,
+optional `podle_outpoint`, and `used_podle` commitment) to SQLite, and replies with:
+
+`MakerFillResponse { round_id, inputs, equal_address, licash_address_hex, excess_sat, fee_sat, maker_output_sat?, abort_token }`.
 
 ### 3. Lock and sign (`POST /v1/sign`)
 
@@ -119,6 +150,29 @@ Before signing, each maker checks:
 
 The maker persists `accepted_lock_id` to SQLite before signing its PSBT inputs
 and returning `SignResponse { round_id, partial_psbt_base64 }`.
+
+### 3b. Reverse lock and finalize for `change_sweep` (`POST /v1/sweep/lock`, `POST /v1/sweep/finalize`)
+
+1. Taker builds the strictly 2-output zero-change PayJoin PSBT `X` (without
+   signing yet) and sends
+   `SweepLockRequest { round_id, psbt_base64, taker_licash_address_hex, min_depth, expiry }`.
+2. Maker validates `X` (`verify_sweep_payjoin_psbt`: exact `maker_output_sat = U_M + Δ_T`,
+   2 outputs, PoDLE outpoint present when PoDLE was used, no unoffered Maker inputs,
+   all inputs currently unspent on Bitcoin with matching `witness_utxo`, and miner fee
+   $\ge 1$ sat/vB), pre-signs and finalizes Maker's conflict transaction spending $U_M$,
+   persists `OutgoingSweepState::Locking` to `MakerStore` (`outgoing_sweeps`), calls
+   `Wallet::lock_tx` paying Taker $\Delta_T - F_M$, persists `lock_id` (`Locked`), and
+   returns `SweepLockResponse { round_id, tx_handover_hex, min_depth, expiry }`.
+3. Taker calls `Wallet::accept_tx_lock` (guarded by `licash-contracts` on mainnet),
+   signs Taker's input(s) via allowlisted signing, and sends
+   `SweepFinalizeRequest { round_id, partial_psbt_base64 }`.
+4. Maker verifies Taker's signatures, signs Maker's input(s) (allowlisted), merges and
+   finalizes `X`, persists `final_tx_hex` (`Finalized`) before broadcast, broadcasts `X`
+   (`Broadcast`), and returns `SweepFinalizeResponse { round_id, txid, tx_hex }`.
+5. If Taker flakes past `sweep_sign_timeout_secs`, broadcast fails, or Maker restarts
+   mid-round, Maker's background `poll_outgoing_sweeps` / `poll_settlements` loop
+   automatically broadcasts the persisted pre-signed conflict transaction so the outgoing
+   `tx-lock` settles `Refund`.
 
 ### 4. Abort (`POST /v1/abort`)
 
@@ -161,9 +215,10 @@ tags:
 - `["t", "zerochange-maker"]`
 - `["expiration", "<unix_timestamp>"]` (NIP-40)
 
-Round messages (`Fill`, `Sign`, `Abort`) and their responses (`Fill`, `Sign`,
-`Abort`, `Error`) are JSON-encoded as `NostrRpcRequest` / `NostrRpcResponse`
-inside `Kind::PrivateDirectMessage` rumors and delivered as NIP-59 gift wraps
+Round messages (`Fill`, `Sign`, `Abort`, `SweepLock`, `SweepFinalize`) and their
+responses (`Fill`, `Sign`, `Abort`, `SweepLock`, `SweepFinalize`, `Error`) are
+JSON-encoded as `NostrRpcRequest` / `NostrRpcResponse` inside
+`Kind::PrivateDirectMessage` rumors and delivered as NIP-59 gift wraps
 (NIP-44 encrypted, randomized outer timestamps, ephemeral outer signing keys).
 Takers generate a fresh ephemeral Nostr keypair per round so relays and makers
 cannot correlate a taker across rounds by pubkey.

@@ -15,16 +15,18 @@ use licash_api::Settled;
 use licash_wallet::LockState;
 use nostr::prelude::{PublicKey, ToBech32};
 use serde::Serialize;
+use zerochange_btc::ChainSource;
 use zerochange_cli::{
-    init_tracing, open_bitcoin_backend, open_licash_wallet, open_licash_wallet_offline,
-    parse_network, parse_public_key, parse_socks5_addr, wire_chain_checkpoints,
+    configure_reveal_guard, init_tracing, open_bitcoin_backend, open_licash_wallet,
+    open_licash_wallet_offline, parse_network, parse_public_key, parse_socks5_addr,
+    wire_chain_checkpoints,
 };
 use zerochange_core::{
     build_nostr_client, CoinJoinOutcome, HttpTransport, MakerTransport, NostrTransport,
-    PersistedTakerRound, RecoveryAction, RoundConfig, TakerClient, TakerStore,
-    DEFAULT_HTTP_TIMEOUT,
+    PayJoinConfig, PayJoinDirectionPreference, PersistedTakerRound, RecoveredRound, RecoveryAction,
+    RoundConfig, TakerClient, TakerStore, DEFAULT_HTTP_TIMEOUT,
 };
-use zerochange_proto::{MakerOffer, RoundMode};
+use zerochange_proto::{estimate_p2wpkh_tx_vbytes, MakerOffer, PayJoinDirection, RoundMode};
 
 /// ZeroChange Taker CLI for changeless CoinJoin / PayJoin rounds over LiCash.
 #[derive(Debug, Parser)]
@@ -45,6 +47,9 @@ enum TakerCommand {
 
     /// Execute a changeless CoinJoin (or PayJoin) round with one or more Makers.
     Coinjoin(Box<CoinjoinArgs>),
+
+    /// Execute a Bidirectional Zero-Change PayJoin payment (Change-Sweep or Top-Up) to a recipient.
+    Pay(Box<PayArgs>),
 
     /// Recover interrupted or unsettled Taker rounds (re-broadcast finalized CoinJoin or pre-signed
     /// conflict transaction and poll hub tx-lock settlement).
@@ -172,13 +177,15 @@ struct CoinjoinArgs {
     #[arg(long)]
     payment_sat: Option<u64>,
 
-    /// Target Bitcoin miner fee in satoshis for the CoinJoin transaction.
-    #[arg(long, default_value_t = 2_000)]
-    miner_fee_sat: u64,
+    /// Target Bitcoin miner fee in satoshis for the CoinJoin transaction
+    /// (when omitted, dynamically estimated from chain feerate).
+    #[arg(long)]
+    miner_fee_sat: Option<u64>,
 
-    /// Miner fee in satoshis for an emergency conflict refund transaction if a Maker aborts.
-    #[arg(long, default_value_t = 1_000)]
-    conflict_fee_sat: u64,
+    /// Miner fee in satoshis for an emergency conflict refund transaction if a Maker aborts
+    /// (when omitted, dynamically estimated from chain feerate).
+    #[arg(long)]
+    conflict_fee_sat: Option<u64>,
 
     /// Comma-separated Maker base URLs for HTTP mode (e.g. http://127.0.0.1:9101,http://127.0.0.1:9102).
     #[arg(long, value_delimiter = ',')]
@@ -234,6 +241,130 @@ struct CoinjoinArgs {
     json: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliPayJoinDirection {
+    Auto,
+    Sweep,
+    Topup,
+}
+
+impl From<CliPayJoinDirection> for PayJoinDirectionPreference {
+    fn from(dir: CliPayJoinDirection) -> Self {
+        match dir {
+            CliPayJoinDirection::Auto => PayJoinDirectionPreference::Auto,
+            CliPayJoinDirection::Sweep => PayJoinDirectionPreference::ChangeSweep,
+            CliPayJoinDirection::Topup => PayJoinDirectionPreference::TopUp,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct PayArgs {
+    /// Path to the LiCash SQLite wallet file.
+    #[arg(long, env = "ZEROCHANGE_WALLET")]
+    wallet: PathBuf,
+
+    /// LiCash hub base URL (e.g. https://hub.example or http://127.0.0.1:8080).
+    #[arg(long, env = "ZEROCHANGE_HUB")]
+    hub: String,
+
+    /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/taker).
+    #[arg(long, env = "ZEROCHANGE_RPC_URL")]
+    rpc_url: String,
+
+    /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
+    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url`).
+    #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
+    bdk_descriptor: Option<String>,
+
+    /// Optional BDK P2WPKH internal (change) descriptor; inferred from `--bdk-descriptor` if omitted.
+    #[arg(long, env = "ZEROCHANGE_BDK_CHANGE_DESCRIPTOR")]
+    bdk_change_descriptor: Option<String>,
+
+    /// Optional path to the BDK wallet persistence store (defaults to `<wallet>.bdk.store`).
+    #[arg(long)]
+    bdk_db: Option<PathBuf>,
+
+    /// Optional starting block height when syncing a fresh BDK wallet from `--rpc-url`.
+    #[arg(long)]
+    bdk_birthday: Option<u32>,
+
+    /// Bitcoin / LiCash network: regtest, mutinynet, signet, or bitcoin (mainnet).
+    #[arg(long, default_value = "mutinynet")]
+    network: String,
+
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP and Nostr requests.
+    #[arg(long)]
+    proxy: Option<String>,
+
+    /// Optional path to the Taker SQLite crash-recovery state DB
+    /// (defaults to `<wallet>.zerochange-taker.sqlite`).
+    #[arg(long)]
+    state_db: Option<PathBuf>,
+
+    /// External Bitcoin recipient address to pay.
+    #[arg(long)]
+    recipient: String,
+
+    /// Exact payment amount in satoshis to send to `--recipient`.
+    #[arg(long)]
+    amount_sat: u64,
+
+    /// Preferred PayJoin direction: auto (sweep first, then topup), sweep, or topup.
+    #[arg(long, value_enum, default_value_t = CliPayJoinDirection::Auto)]
+    direction: CliPayJoinDirection,
+
+    /// Optional explicit Bitcoin miner fee in satoshis (when omitted, dynamically estimated from chain feerate).
+    #[arg(long)]
+    miner_fee_sat: Option<u64>,
+
+    /// Optional explicit miner fee in satoshis for a TopUp pre-signed conflict refund transaction
+    /// (when omitted, dynamically estimated from chain feerate).
+    #[arg(long)]
+    conflict_fee_sat: Option<u64>,
+
+    /// Relative tx-lock expiry in blocks above hub height.
+    #[arg(long, default_value_t = 40)]
+    lock_expiry_blocks: u32,
+
+    /// Minimum confirmation depth for tx-lock settlement.
+    #[arg(long, default_value_t = 6)]
+    min_depth: u32,
+
+    /// Minimum confirmations required on Taker UTXOs.
+    #[arg(long, default_value_t = 1)]
+    min_confirmations: u32,
+
+    /// Allow accepting incoming Change-Sweep tx-locks without a Lichen graph-20+ recovery contract guard.
+    /// ONLY permitted on test networks (regtest, signet, mutinynet) against dev/mock hubs.
+    #[arg(long, default_value_t = false)]
+    allow_unprotected_dev: bool,
+
+    /// Comma-separated Maker base URLs for HTTP mode (e.g. http://127.0.0.1:9101,http://127.0.0.1:9102).
+    #[arg(long, value_delimiter = ',')]
+    makers: Vec<String>,
+
+    /// Comma-separated Nostr relay URLs for NIP-17 mode (e.g. wss://relay.damus.io,wss://nos.lol).
+    #[arg(long, env = "ZEROCHANGE_RELAYS", value_delimiter = ',')]
+    relays: Vec<String>,
+
+    /// Optional comma-separated Maker Nostr public keys (npub1... or 64-char hex) to allowlist in Nostr mode.
+    #[arg(long, value_delimiter = ',')]
+    maker_pubkeys: Vec<String>,
+
+    /// Timeout in seconds when querying Nostr relays for kind 38340 Maker offers.
+    #[arg(long, default_value_t = 5)]
+    discovery_timeout_secs: u64,
+
+    /// Timeout in seconds for each NIP-17 Maker fill/sign RPC request.
+    #[arg(long, default_value_t = 30)]
+    rpc_timeout_secs: u64,
+
+    /// Output the PayJoin outcome as JSON.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
 #[derive(Debug)]
 enum CoinjoinTransport {
     Http {
@@ -245,54 +376,79 @@ enum CoinjoinTransport {
     },
 }
 
+fn resolve_maker_transport(
+    makers: &[String],
+    relays: &[String],
+    maker_pubkeys: &[String],
+    discovery_timeout_secs: u64,
+    rpc_timeout_secs: u64,
+) -> anyhow::Result<CoinjoinTransport> {
+    let maker_urls: Vec<String> = makers
+        .iter()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let relays: Vec<String> = relays
+        .iter()
+        .map(|r| r.trim().to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+
+    match (maker_urls.is_empty(), relays.is_empty()) {
+        (true, true) => {
+            bail!("exactly one of --makers (HTTP mode) or --relays (Nostr NIP-17 mode) must be provided");
+        }
+        (false, false) => {
+            bail!("--makers and --relays are mutually exclusive; specify only one transport mode");
+        }
+        (false, true) => {
+            if !maker_pubkeys.is_empty() {
+                bail!("--maker-pubkeys can only be used with --relays (Nostr mode)");
+            }
+            Ok(CoinjoinTransport::Http { maker_urls })
+        }
+        (true, false) => {
+            if discovery_timeout_secs == 0 {
+                bail!("--discovery-timeout-secs must be at least 1");
+            }
+            if rpc_timeout_secs == 0 {
+                bail!("--rpc-timeout-secs must be at least 1");
+            }
+            let maker_pubkeys = maker_pubkeys
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(parse_public_key)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok(CoinjoinTransport::Nostr {
+                relays,
+                maker_pubkeys,
+            })
+        }
+    }
+}
+
 impl CoinjoinArgs {
     fn resolve_transport(&self) -> anyhow::Result<CoinjoinTransport> {
-        let maker_urls: Vec<String> = self
-            .makers
-            .iter()
-            .map(|u| u.trim().to_string())
-            .filter(|u| !u.is_empty())
-            .collect();
-        let relays: Vec<String> = self
-            .relays
-            .iter()
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty())
-            .collect();
+        resolve_maker_transport(
+            &self.makers,
+            &self.relays,
+            &self.maker_pubkeys,
+            self.discovery_timeout_secs,
+            self.rpc_timeout_secs,
+        )
+    }
+}
 
-        match (maker_urls.is_empty(), relays.is_empty()) {
-            (true, true) => {
-                bail!("exactly one of --makers (HTTP mode) or --relays (Nostr NIP-17 mode) must be provided");
-            }
-            (false, false) => {
-                bail!("--makers and --relays are mutually exclusive; specify only one transport mode");
-            }
-            (false, true) => {
-                if !self.maker_pubkeys.is_empty() {
-                    bail!("--maker-pubkeys can only be used with --relays (Nostr mode)");
-                }
-                Ok(CoinjoinTransport::Http { maker_urls })
-            }
-            (true, false) => {
-                if self.discovery_timeout_secs == 0 {
-                    bail!("--discovery-timeout-secs must be at least 1");
-                }
-                if self.rpc_timeout_secs == 0 {
-                    bail!("--rpc-timeout-secs must be at least 1");
-                }
-                let maker_pubkeys = self
-                    .maker_pubkeys
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(parse_public_key)
-                    .collect::<anyhow::Result<Vec<_>>>()?;
-                Ok(CoinjoinTransport::Nostr {
-                    relays,
-                    maker_pubkeys,
-                })
-            }
-        }
+impl PayArgs {
+    fn resolve_transport(&self) -> anyhow::Result<CoinjoinTransport> {
+        resolve_maker_transport(
+            &self.makers,
+            &self.relays,
+            &self.maker_pubkeys,
+            self.discovery_timeout_secs,
+            self.rpc_timeout_secs,
+        )
     }
 }
 
@@ -526,6 +682,12 @@ struct OwedTxLockJson {
     settled: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct RecoverJson {
+    recovered_rounds: Vec<RecoveredRound>,
+    settled_owed_locks: Vec<OwedTxLockJson>,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = TakerCli::parse();
@@ -534,6 +696,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         TakerCommand::Offers(args) => run_offers(args).await,
         TakerCommand::Coinjoin(args) => run_coinjoin(*args).await,
+        TakerCommand::Pay(args) => run_pay(*args).await,
         TakerCommand::Recover(args) => run_recover(args).await,
         TakerCommand::Status(args) => run_status(args).await,
     }
@@ -554,6 +717,7 @@ fn format_modes(modes: &[RoundMode]) -> String {
         .map(|m| match m {
             RoundMode::CoinJoin => "coinjoin",
             RoundMode::PayJoin => "payjoin",
+            RoundMode::ChangeSweep => "change_sweep",
         })
         .collect::<Vec<_>>()
         .join(",")
@@ -636,29 +800,31 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
 
     if !http_fetched.is_empty() {
         println!(
-            "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} HUB",
+            "{:<28} {:<18} {:<10} {:<21} {:<12} {:<12} {:<15} {:<5} {:<30} HUB",
             "URL",
             "MAKER ID",
             "NETWORK",
             "EQUAL RANGE (SAT)",
             "HEADROOM",
+            "ECASH SPEND",
             "FEE (BASE+PPM)",
             "DEPTH",
             "MODES"
         );
-        println!("{}", "-".repeat(145));
+        println!("{}", "-".repeat(172));
         for entry in &http_fetched {
             let o = &entry.offer;
             let range = format!("{}..{}", o.min_equal_sat, o.max_equal_sat);
             let fee = format!("{}+{}ppm", o.fee_base_sat, o.fee_ppm);
             let modes = format_modes(&o.modes);
             println!(
-                "{:<28} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} {}",
+                "{:<28} {:<18} {:<10} {:<21} {:<12} {:<12} {:<15} {:<5} {:<30} {}",
                 entry.url.as_deref().unwrap_or(""),
                 o.maker_id,
                 o.network,
                 range,
                 o.max_ecash_change_sat,
+                o.max_ecash_spend_sat,
                 fee,
                 o.min_depth,
                 modes,
@@ -672,31 +838,33 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
             println!();
         }
         println!(
-            "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} HUB",
+            "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<12} {:<15} {:<5} {:<30} HUB",
             "NPUB",
             "PUBKEY",
             "MAKER ID",
             "NETWORK",
             "EQUAL RANGE (SAT)",
             "HEADROOM",
+            "ECASH SPEND",
             "FEE (BASE+PPM)",
             "DEPTH",
             "MODES"
         );
-        println!("{}", "-".repeat(250));
+        println!("{}", "-".repeat(278));
         for entry in &nostr_fetched {
             let o = &entry.offer;
             let range = format!("{}..{}", o.min_equal_sat, o.max_equal_sat);
             let fee = format!("{}+{}ppm", o.fee_base_sat, o.fee_ppm);
             let modes = format_modes(&o.modes);
             println!(
-                "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<15} {:<5} {:<16} {}",
+                "{:<64} {:<64} {:<18} {:<10} {:<21} {:<12} {:<12} {:<15} {:<5} {:<30} {}",
                 entry.npub.as_deref().unwrap_or(""),
                 entry.pubkey.as_deref().unwrap_or(""),
                 o.maker_id,
                 o.network,
                 range,
                 o.max_ecash_change_sat,
+                o.max_ecash_spend_sat,
                 fee,
                 o.min_depth,
                 modes,
@@ -765,6 +933,32 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
         }
     }
 
+    let miner_fee_sat = match args.miner_fee_sat {
+        Some(fee) => fee,
+        None => {
+            let feerate = btc
+                .estimate_feerate_sat_per_vb(3)
+                .await
+                .context("failed to estimate confirmation feerate for CoinJoin miner fee")?;
+            let vbytes = estimate_p2wpkh_tx_vbytes(
+                args.min_makers.saturating_add(1),
+                args.min_makers.saturating_add(2),
+            );
+            feerate.saturating_mul(vbytes)
+        }
+    };
+    let conflict_fee_sat = match args.conflict_fee_sat {
+        Some(fee) => fee,
+        None => {
+            let feerate = btc
+                .estimate_feerate_sat_per_vb(2)
+                .await
+                .context("failed to estimate confirmation feerate for conflict tx fee")?;
+            let vbytes = estimate_p2wpkh_tx_vbytes(1, 1);
+            feerate.saturating_mul(vbytes)
+        }
+    };
+
     let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
     let taker = TakerClient::open(wallet, btc, Some(&state_db)).with_context(|| {
         format!(
@@ -789,8 +983,8 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
         mode: args.mode.into(),
         equal_sat: args.equal_sat,
         payment_sat: args.payment_sat,
-        miner_fee_sat: args.miner_fee_sat,
-        conflict_fee_sat: args.conflict_fee_sat,
+        miner_fee_sat,
+        conflict_fee_sat,
         min_makers: args.min_makers,
         lock_expiry_blocks: args.lock_expiry_blocks,
         min_depth: args.min_depth,
@@ -909,6 +1103,170 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_pay(args: PayArgs) -> anyhow::Result<()> {
+    let (btc_network, chain_profile) = parse_network(&args.network)?;
+    let transport = args.resolve_transport()?;
+
+    let recipient_address = Address::from_str(&args.recipient)
+        .with_context(|| format!("invalid --recipient Bitcoin address '{}'", args.recipient))?
+        .require_network(btc_network)
+        .with_context(|| {
+            format!(
+                "--recipient address '{}' does not match network '{btc_network}'",
+                args.recipient
+            )
+        })?;
+
+    let nostr_socks5_proxy = match &transport {
+        CoinjoinTransport::Nostr { .. } => args
+            .proxy
+            .as_deref()
+            .map(parse_socks5_addr)
+            .transpose()
+            .context(
+                "Nostr mode requires --proxy to be a SOCKS5 socket address (e.g. socks5h://127.0.0.1:9050)",
+            )?,
+        CoinjoinTransport::Http { .. } => None,
+    };
+
+    let wallet = open_licash_wallet(&args.wallet, &args.hub, args.proxy.as_deref()).await?;
+    if wallet.network() != chain_profile {
+        bail!(
+            "LiCash wallet network '{}' does not match --network '{}'",
+            wallet.network(),
+            chain_profile
+        );
+    }
+
+    configure_reveal_guard(
+        &wallet,
+        &args.wallet,
+        chain_profile,
+        args.allow_unprotected_dev,
+    )?;
+
+    let btc = open_bitcoin_backend(
+        &args.rpc_url,
+        btc_network,
+        chain_profile,
+        &args.wallet,
+        args.bdk_descriptor.as_deref(),
+        args.bdk_change_descriptor.as_deref(),
+        args.bdk_db.as_deref(),
+        args.bdk_birthday,
+    )?;
+    btc.sync().await?;
+    let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
+
+    let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
+    let taker = TakerClient::open(wallet, btc, Some(&state_db)).with_context(|| {
+        format!(
+            "failed to open Taker recovery state DB at '{}'",
+            state_db.display()
+        )
+    })?;
+    let interrupted = taker
+        .interrupted_rounds()
+        .context("failed to query interrupted Taker rounds")?;
+    if !interrupted.is_empty() {
+        bail!(
+            "found {} interrupted Taker round(s) in '{}' (first round_id={}, state={}); run `zerochange-taker recover` before starting a new payment",
+            interrupted.len(),
+            state_db.display(),
+            interrupted[0].round_id,
+            interrupted[0].state,
+        );
+    }
+
+    let payjoin_cfg = PayJoinConfig {
+        hub_url: args.hub.clone(),
+        recipient_address,
+        payment_sat: args.amount_sat,
+        direction: args.direction.into(),
+        miner_fee_sat: args.miner_fee_sat,
+        conflict_fee_sat: args.conflict_fee_sat,
+        lock_expiry_blocks: args.lock_expiry_blocks,
+        min_depth: args.min_depth,
+        min_confirmations: args.min_confirmations,
+    };
+
+    let outcome = match transport {
+        CoinjoinTransport::Http { maker_urls } => {
+            tracing::info!(
+                network = %chain_profile.name(),
+                tip_height = tip.height,
+                hub = %args.hub,
+                transport = "http",
+                makers = maker_urls.len(),
+                amount_sat = args.amount_sat,
+                direction = ?payjoin_cfg.direction,
+                "starting Bidirectional Zero-Change PayJoin"
+            );
+            let http_transport = HttpTransport::new(
+                maker_urls,
+                args.proxy.as_deref(),
+                Duration::from_secs(args.rpc_timeout_secs.max(1)),
+            )
+            .context("failed to initialize HTTP Maker transport")?;
+            taker.run_payjoin(&http_transport, &payjoin_cfg).await?
+        }
+        CoinjoinTransport::Nostr {
+            relays,
+            maker_pubkeys,
+        } => {
+            tracing::info!(
+                network = %chain_profile.name(),
+                tip_height = tip.height,
+                hub = %args.hub,
+                transport = "nostr",
+                relays = ?relays,
+                maker_pubkeys = maker_pubkeys.len(),
+                amount_sat = args.amount_sat,
+                direction = ?payjoin_cfg.direction,
+                "starting Bidirectional Zero-Change PayJoin over Nostr NIP-17"
+            );
+            let client =
+                build_nostr_client(None, &relays, nostr_socks5_proxy, Duration::from_secs(10))
+                    .await
+                    .context("failed to connect to Nostr relays")?;
+            let nostr_transport = NostrTransport::new(
+                client.clone(),
+                maker_pubkeys,
+                Duration::from_secs(args.discovery_timeout_secs),
+                Duration::from_secs(args.rpc_timeout_secs),
+            );
+            let outcome_res = taker.run_payjoin(&nostr_transport, &payjoin_cfg).await;
+            client.shutdown().await;
+            outcome_res?
+        }
+    };
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        return Ok(());
+    }
+
+    let direction_label = match outcome.direction {
+        PayJoinDirection::ChangeSweep => "change_sweep (maker absorbs excess, pays taker ecash)",
+        PayJoinDirection::TopUp => "top_up (maker covers deficit, receives taker ecash)",
+    };
+    println!("Zero-Change PayJoin broadcast successfully!");
+    println!("  round_id:            {}", outcome.round_id);
+    println!("  direction:           {direction_label}");
+    println!("  txid:                {}", outcome.txid);
+    println!("  payment_sat:         {}", outcome.payment_sat);
+    println!("  delta_sat:           {}", outcome.delta_sat);
+    println!("  maker_id:            {}", outcome.maker_id);
+    println!("  maker_fee_sat:       {}", outcome.maker_fee_sat);
+    println!("  offchain_payout_sat: {}", outcome.offchain_payout_sat);
+    println!("  miner_fee_sat:       {}", outcome.miner_fee_sat);
+    println!("  maker_output_sat:    {}", outcome.maker_output_sat);
+    println!("  licash_lock_id:      {}", outcome.lock_id);
+    println!("  lock_expiry:         {}", outcome.lock_expiry);
+
+    Ok(())
+}
+
 async fn run_recover(args: RecoverArgs) -> anyhow::Result<()> {
     let (btc_network, chain_profile) = parse_network(&args.network)?;
     let wallet = match args.hub.as_deref() {
@@ -954,49 +1312,96 @@ async fn run_recover(args: RecoverArgs) -> anyhow::Result<()> {
         .recover_rounds()
         .await
         .context("failed to recover persisted Taker rounds")?;
+    let settled_owed = taker
+        .poll_owed_locks()
+        .await
+        .context("failed to poll incoming owed tx-locks")?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&recovered)?);
-        return Ok(());
-    }
-
-    if recovered.is_empty() {
-        println!("No active Taker rounds to recover.");
-        return Ok(());
-    }
-
-    println!("Recovered Taker Rounds ({}):", recovered.len());
-    for r in &recovered {
-        let detail = match &r.action {
-            RecoveryAction::SettledPaid { lock_id, txid } => {
-                format!("settled_paid (lock={}, txid={txid})", &lock_id[..lock_id.len().min(16)])
-            }
-            RecoveryAction::SettledRefunded { lock_id } => {
-                format!("settled_refunded (lock={})", &lock_id[..lock_id.len().min(16)])
-            }
-            RecoveryAction::Abandoned { reason } => format!("abandoned ({reason})"),
-            RecoveryAction::BroadcastCoinJoin { lock_id, txid } => {
-                format!(
-                    "broadcast_coinjoin (lock={}, txid={txid})",
-                    &lock_id[..lock_id.len().min(16)]
-                )
-            }
-            RecoveryAction::BroadcastConflict {
-                lock_id,
-                conflict_txid,
-            } => format!(
-                "broadcast_conflict (lock={}, conflict_txid={conflict_txid})",
-                &lock_id[..lock_id.len().min(16)]
-            ),
-            RecoveryAction::AwaitingSettlement { lock_id, state } => format!(
-                "awaiting_settlement (lock={}, state={state})",
-                &lock_id[..lock_id.len().min(16)]
-            ),
+        let dto = RecoverJson {
+            recovered_rounds: recovered,
+            settled_owed_locks: settled_owed
+                .iter()
+                .map(|o| OwedTxLockJson {
+                    id: o.id.clone(),
+                    hub: o.hub.clone(),
+                    txid: Txid::from_byte_array(o.txid).to_string(),
+                    amount_msat: o.amount.msat(),
+                    start: o.start,
+                    expiry: o.expiry,
+                    depth: o.depth,
+                    settled: o.settled.map(format_settled),
+                })
+                .collect(),
         };
-        println!(
-            "  {} [{} -> {}] {}",
-            r.round_id, r.previous_state, r.current_state, detail
-        );
+        println!("{}", serde_json::to_string_pretty(&dto)?);
+        return Ok(());
+    }
+
+    if recovered.is_empty() && settled_owed.is_empty() {
+        println!("No active Taker rounds to recover and no newly settled incoming tx-locks.");
+        return Ok(());
+    }
+
+    if !recovered.is_empty() {
+        println!("Recovered Taker Rounds ({}):", recovered.len());
+        for r in &recovered {
+            let detail = match &r.action {
+                RecoveryAction::SettledPaid { lock_id, txid } => {
+                    format!(
+                        "settled_paid (lock={}, txid={txid})",
+                        &lock_id[..lock_id.len().min(16)]
+                    )
+                }
+                RecoveryAction::SettledRefunded { lock_id } => {
+                    format!("settled_refunded (lock={})", &lock_id[..lock_id.len().min(16)])
+                }
+                RecoveryAction::Abandoned { reason } => format!("abandoned ({reason})"),
+                RecoveryAction::BroadcastCoinJoin { lock_id, txid } => {
+                    format!(
+                        "broadcast_coinjoin (lock={}, txid={txid})",
+                        &lock_id[..lock_id.len().min(16)]
+                    )
+                }
+                RecoveryAction::BroadcastConflict {
+                    lock_id,
+                    conflict_txid,
+                } => format!(
+                    "broadcast_conflict (lock={}, conflict_txid={conflict_txid})",
+                    &lock_id[..lock_id.len().min(16)]
+                ),
+                RecoveryAction::AwaitingSettlement { lock_id, state } => format!(
+                    "awaiting_settlement (lock={}, state={state})",
+                    &lock_id[..lock_id.len().min(16)]
+                ),
+            };
+            println!(
+                "  {} [{} -> {}] {}",
+                r.round_id, r.previous_state, r.current_state, detail
+            );
+        }
+    }
+
+    if !settled_owed.is_empty() {
+        if !recovered.is_empty() {
+            println!();
+        }
+        println!("Settled Incoming Tx-Locks ({}):", settled_owed.len());
+        for o in &settled_owed {
+            let txid = Txid::from_byte_array(o.txid);
+            let branch = o
+                .settled
+                .map(format_settled)
+                .unwrap_or_else(|| "pending".to_string());
+            println!(
+                "  {} hub={} txid={} amount={} branch={}",
+                &o.id[..o.id.len().min(16)],
+                o.hub,
+                txid,
+                o.amount,
+                branch
+            );
+        }
     }
 
     Ok(())
@@ -1237,8 +1642,8 @@ mod tests {
                 assert_eq!(args.network, "mutinynet");
                 assert_eq!(args.equal_sat, 250_000);
                 assert_eq!(args.payment_sat, Some(175_000));
-                assert_eq!(args.miner_fee_sat, 2_000);
-                assert_eq!(args.conflict_fee_sat, 1_000);
+                assert_eq!(args.miner_fee_sat, None);
+                assert_eq!(args.conflict_fee_sat, None);
                 assert_eq!(args.min_makers, 1);
                 assert_eq!(args.lock_expiry_blocks, 40);
                 assert_eq!(args.min_depth, 6);
@@ -1464,6 +1869,195 @@ mod tests {
                 );
             }
             other => panic!("expected Recover subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_taker_pay_subcommand_directions_fees_and_transports() {
+        // Defaults: --direction auto, dynamic fees (None), --allow-unprotected-dev false, HTTP transport.
+        let cli_auto = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "150000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+
+        match cli_auto.command {
+            TakerCommand::Pay(args) => {
+                assert_eq!(args.network, "mutinynet");
+                assert_eq!(args.recipient, "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx");
+                assert_eq!(args.amount_sat, 150_000);
+                assert_eq!(args.direction, CliPayJoinDirection::Auto);
+                assert_eq!(
+                    PayJoinDirectionPreference::from(args.direction),
+                    PayJoinDirectionPreference::Auto
+                );
+                assert_eq!(args.miner_fee_sat, None);
+                assert_eq!(args.conflict_fee_sat, None);
+                assert_eq!(args.lock_expiry_blocks, 40);
+                assert_eq!(args.min_depth, 6);
+                assert_eq!(args.min_confirmations, 1);
+                assert!(!args.allow_unprotected_dev);
+                assert!(!args.json);
+                match args.resolve_transport().unwrap() {
+                    CoinjoinTransport::Http { maker_urls } => {
+                        assert_eq!(maker_urls, vec!["http://127.0.0.1:9101".to_string()]);
+                    }
+                    other => panic!("expected Http transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // Explicit --direction sweep, fee overrides, --allow-unprotected-dev, and Nostr transport.
+        let maker_key = nostr::prelude::Keys::generate();
+        let maker_npub = maker_key.public_key().to_bech32().unwrap();
+        let cli_sweep = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "120000",
+            "--direction",
+            "sweep",
+            "--miner-fee-sat",
+            "1200",
+            "--conflict-fee-sat",
+            "800",
+            "--allow-unprotected-dev",
+            "--relays",
+            "wss://relay.example",
+            "--maker-pubkeys",
+            &maker_npub,
+            "--json",
+        ])
+        .unwrap();
+
+        match cli_sweep.command {
+            TakerCommand::Pay(args) => {
+                assert_eq!(args.direction, CliPayJoinDirection::Sweep);
+                assert_eq!(
+                    PayJoinDirectionPreference::from(args.direction),
+                    PayJoinDirectionPreference::ChangeSweep
+                );
+                assert_eq!(args.miner_fee_sat, Some(1_200));
+                assert_eq!(args.conflict_fee_sat, Some(800));
+                assert!(args.allow_unprotected_dev);
+                assert!(args.json);
+                match args.resolve_transport().unwrap() {
+                    CoinjoinTransport::Nostr {
+                        relays,
+                        maker_pubkeys,
+                    } => {
+                        assert_eq!(relays, vec!["wss://relay.example".to_string()]);
+                        assert_eq!(maker_pubkeys, vec![maker_key.public_key()]);
+                    }
+                    other => panic!("expected Nostr transport, got {other:?}"),
+                }
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // Explicit --direction topup.
+        let cli_topup = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "300000",
+            "--direction",
+            "topup",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+
+        match cli_topup.command {
+            TakerCommand::Pay(args) => {
+                assert_eq!(args.direction, CliPayJoinDirection::Topup);
+                assert_eq!(
+                    PayJoinDirectionPreference::from(args.direction),
+                    PayJoinDirectionPreference::TopUp
+                );
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // Mutually exclusive --makers and --relays rejected.
+        let cli_both = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "150000",
+            "--makers",
+            "http://127.0.0.1:9101",
+            "--relays",
+            "wss://relay.example",
+        ])
+        .unwrap();
+        match cli_both.command {
+            TakerCommand::Pay(args) => {
+                let err = args.resolve_transport().unwrap_err();
+                assert!(err.to_string().contains("mutually exclusive"));
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // Missing both --makers and --relays rejected.
+        let cli_neither = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "150000",
+        ])
+        .unwrap();
+        match cli_neither.command {
+            TakerCommand::Pay(args) => {
+                let err = args.resolve_transport().unwrap_err();
+                assert!(err.to_string().contains("exactly one"));
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
         }
     }
 }

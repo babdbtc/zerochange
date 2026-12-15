@@ -251,6 +251,34 @@ struct RpcWalletProcessPsbt {
     complete: bool,
 }
 
+#[derive(Deserialize)]
+struct RpcEstimateSmartFee {
+    #[serde(default)]
+    feerate: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct RpcMempoolInfo {
+    #[serde(default)]
+    mempoolminfee: Option<f64>,
+    #[serde(default)]
+    minrelaytxfee: Option<f64>,
+}
+
+/// Convert a Bitcoin Core feerate in BTC/kvB into a conservative sat/vB estimate (always >= 1).
+///
+/// Returns `None` for non-positive, non-finite, or overflowing rates.
+pub fn btc_per_kvb_to_sat_per_vb(rate: f64) -> Option<u64> {
+    if !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let sat_per_vb = rate * 100_000.0;
+    if !sat_per_vb.is_finite() || sat_per_vb > u64::MAX as f64 {
+        return None;
+    }
+    Some((sat_per_vb.ceil() as u64).max(1))
+}
+
 impl CoreRpcBackend {
     /// Construct a new Bitcoin Core RPC client.
     ///
@@ -552,6 +580,25 @@ impl CoreRpcBackend {
         Checkpoint::new(self.profile, height, header_bytes, times, period_start)
             .map_err(|e| BtcError::Checkpoint(format!("checkpoint at height {height}: {e}")))
     }
+
+    async fn estimate_feerate_sat_per_vb_impl(&self, conf_target: u32) -> Result<u64, BtcError> {
+        let target = conf_target.max(1);
+        let est: RpcEstimateSmartFee = self
+            .call("estimatesmartfee", json!([target, "CONSERVATIVE"]))
+            .await?;
+        if let Some(sat_per_vb) = est.feerate.and_then(btc_per_kvb_to_sat_per_vb) {
+            return Ok(sat_per_vb);
+        }
+
+        let mempool: RpcMempoolInfo = self.call("getmempoolinfo", json!([])).await?;
+        let min_fee = mempool.mempoolminfee.and_then(btc_per_kvb_to_sat_per_vb);
+        let relay_fee = mempool.minrelaytxfee.and_then(btc_per_kvb_to_sat_per_vb);
+        Ok(match (min_fee, relay_fee) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 1,
+        })
+    }
 }
 
 impl ChainSource for CoreRpcBackend {
@@ -583,6 +630,13 @@ impl ChainSource for CoreRpcBackend {
         height: u32,
     ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
         Box::pin(self.checkpoint_impl(height))
+    }
+
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+        Box::pin(self.estimate_feerate_sat_per_vb_impl(conf_target))
     }
 }
 
@@ -962,5 +1016,93 @@ mod tests {
             rpc.secret_key_for_outpoint(OutPoint::null()).await.unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn btc_per_kvb_conversion_cases() {
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.00001), Some(1));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.000001), Some(1));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.000015), Some(2));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.00025), Some(25));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.0), None);
+        assert_eq!(btc_per_kvb_to_sat_per_vb(-0.00001), None);
+        assert_eq!(btc_per_kvb_to_sat_per_vb(f64::NAN), None);
+        assert_eq!(btc_per_kvb_to_sat_per_vb(f64::INFINITY), None);
+        assert_eq!(btc_per_kvb_to_sat_per_vb(f64::NEG_INFINITY), None);
+    }
+
+    #[tokio::test]
+    async fn core_rpc_estimate_feerate_smartfee_and_mempool_fallback() {
+        // 1. estimatesmartfee returns a valid rate (clamping conf_target 0 -> 1).
+        let url_smart = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            let id = req["id"].clone();
+            match method {
+                "estimatesmartfee" => {
+                    assert_eq!(params[0].as_u64(), Some(1));
+                    assert_eq!(params[1].as_str(), Some("CONSERVATIVE"));
+                    (
+                        200,
+                        json!({"result": {"feerate": 0.000125, "blocks": 1}, "error": null, "id": id}),
+                    )
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+        let rpc_smart =
+            CoreRpcBackend::new(&url_smart, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+                .unwrap();
+        assert_eq!(rpc_smart.estimate_feerate_sat_per_vb(0).await.unwrap(), 13);
+
+        // 2. estimatesmartfee omits feerate -> falls back to getmempoolinfo.
+        let url_mempool = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            let id = req["id"].clone();
+            match method {
+                "estimatesmartfee" => {
+                    assert_eq!(params[0].as_u64(), Some(6));
+                    assert_eq!(params[1].as_str(), Some("CONSERVATIVE"));
+                    (
+                        200,
+                        json!({"result": {"errors": ["Insufficient data"], "blocks": 6}, "error": null, "id": id}),
+                    )
+                }
+                "getmempoolinfo" => (
+                    200,
+                    json!({"result": {"mempoolminfee": 0.000035, "minrelaytxfee": 0.00001}, "error": null, "id": id}),
+                ),
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+        let rpc_mempool = CoreRpcBackend::new(
+            &url_mempool,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+        assert_eq!(rpc_mempool.estimate_feerate_sat_per_vb(6).await.unwrap(), 4);
+
+        // 3. Both estimatesmartfee and getmempoolinfo lack positive fees -> floor at 1 sat/vB.
+        let url_floor = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let id = req["id"].clone();
+            match method {
+                "estimatesmartfee" => (200, json!({"result": {}, "error": null, "id": id})),
+                "getmempoolinfo" => (
+                    200,
+                    json!({"result": {"mempoolminfee": 0.0, "minrelaytxfee": 0.0}, "error": null, "id": id}),
+                ),
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+        let rpc_floor =
+            CoreRpcBackend::new(&url_floor, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+                .unwrap();
+        assert_eq!(rpc_floor.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
     }
 }

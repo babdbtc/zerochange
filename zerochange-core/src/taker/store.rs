@@ -480,6 +480,7 @@ fn round_mode_to_str(mode: RoundMode) -> &'static str {
     match mode {
         RoundMode::CoinJoin => "coin_join",
         RoundMode::PayJoin => "pay_join",
+        RoundMode::ChangeSweep => "change_sweep",
     }
 }
 
@@ -487,6 +488,7 @@ fn round_mode_from_str(s: &str) -> Result<RoundMode, CoreError> {
     match s {
         "coin_join" => Ok(RoundMode::CoinJoin),
         "pay_join" => Ok(RoundMode::PayJoin),
+        "change_sweep" => Ok(RoundMode::ChangeSweep),
         other => Err(CoreError::Validation(format!(
             "unknown round mode in taker state DB: '{other}'"
         ))),

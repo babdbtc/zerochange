@@ -55,6 +55,8 @@ struct SimChainState {
     mempool_utxos: BTreeMap<OutPoint, TxOut>,
     /// Monotonic counter included in coinbase outputs to guarantee unique coinbase txids.
     mined_seq: u32,
+    /// Simulated conservative confirmation feerate in sat/vB (always >= 1).
+    feerate_sat_per_vb: u64,
 }
 
 /// Thread-safe in-memory regtest chain simulator producing real valid Bitcoin blocks.
@@ -92,6 +94,7 @@ impl SimChain {
                 mempool_spent: HashSet::new(),
                 mempool_utxos: BTreeMap::new(),
                 mined_seq: 0,
+                feerate_sat_per_vb: 2,
             })),
         }
     }
@@ -136,6 +139,14 @@ impl SimChain {
             .expect("SimChain lock poisoned")
             .mempool
             .len()
+    }
+
+    /// Set the simulated conservative confirmation feerate in sat/vB (clamped to at least 1).
+    pub fn set_feerate_sat_per_vb(&self, sat_per_vb: u64) {
+        self.state
+            .lock()
+            .expect("SimChain lock poisoned")
+            .feerate_sat_per_vb = sat_per_vb.max(1);
     }
 
     /// Look up an unspent `TxOut` in the confirmed UTXO set or mempool.
@@ -749,6 +760,19 @@ impl ChainSource for SimChain {
     ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
         Box::pin(async move { SimChain::checkpoint(self, height) })
     }
+
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        _conf_target: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+        Box::pin(async move {
+            Ok(self
+                .state
+                .lock()
+                .expect("SimChain lock poisoned")
+                .feerate_sat_per_vb)
+        })
+    }
 }
 
 impl ChainSource for SimWallet {
@@ -780,6 +804,13 @@ impl ChainSource for SimWallet {
         height: u32,
     ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
         Box::pin(async move { self.chain.checkpoint(height) })
+    }
+
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+        self.chain.estimate_feerate_sat_per_vb(conf_target)
     }
 }
 
@@ -1161,5 +1192,26 @@ mod tests {
             .unwrap();
         assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
         assert_eq!(signed.inputs[1].partial_sigs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sim_chain_estimate_feerate_defaults_updates_and_delegates() {
+        let chain = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let wallet = chain.new_wallet("fee-test");
+        let split = crate::SplitBackend::new(chain.clone(), wallet.clone());
+
+        assert_eq!(chain.estimate_feerate_sat_per_vb(6).await.unwrap(), 2);
+        assert_eq!(wallet.estimate_feerate_sat_per_vb(6).await.unwrap(), 2);
+        assert_eq!(split.estimate_feerate_sat_per_vb(6).await.unwrap(), 2);
+
+        chain.set_feerate_sat_per_vb(15);
+        assert_eq!(chain.estimate_feerate_sat_per_vb(1).await.unwrap(), 15);
+        assert_eq!(wallet.estimate_feerate_sat_per_vb(1).await.unwrap(), 15);
+        assert_eq!(split.estimate_feerate_sat_per_vb(1).await.unwrap(), 15);
+
+        // Zero clamps to 1 sat/vB.
+        chain.set_feerate_sat_per_vb(0);
+        assert_eq!(chain.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
+        assert_eq!(wallet.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
     }
 }

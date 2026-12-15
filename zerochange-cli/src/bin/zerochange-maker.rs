@@ -83,6 +83,21 @@ struct MakerCli {
     #[arg(long, default_value_t = 500_000)]
     max_ecash_change: u64,
 
+    /// Optional cap on outgoing LiCash ecash spent in Change-Sweep PayJoin rounds (in satoshis).
+    /// When omitted, advertises up to the full available hub balance.
+    #[arg(long)]
+    max_ecash_spend: Option<u64>,
+
+    /// Seconds to wait for Taker finalization after locking outgoing Change-Sweep ecash
+    /// before recovery broadcasts the Maker's pre-signed conflict transaction.
+    #[arg(long, default_value_t = 60)]
+    sweep_sign_timeout_secs: u64,
+
+    /// Optional explicit miner fee in satoshis for the Maker's pre-signed Change-Sweep
+    /// conflict transaction (when omitted, dynamically estimated from chain feerate).
+    #[arg(long)]
+    conflict_fee_sat: Option<u64>,
+
     /// Flat maker fee base in satoshis.
     #[arg(long, default_value_t = 500)]
     fee_base: u64,
@@ -202,6 +217,9 @@ impl MakerCli {
         if self.reservation_ttl == 0 {
             bail!("--reservation-ttl must be at least 1");
         }
+        if self.sweep_sign_timeout_secs == 0 {
+            bail!("--sweep-sign-timeout-secs must be at least 1");
+        }
         let relays = self.cleaned_relays();
         if self.no_http && relays.is_empty() {
             bail!("--no-http requires at least one Nostr relay via --relays or ZEROCHANGE_RELAYS");
@@ -244,16 +262,23 @@ impl MakerCli {
             min_equal_sat: self.min_equal_sat,
             max_equal_sat: self.max_equal_sat,
             max_ecash_change_sat: self.max_ecash_change,
+            max_ecash_spend_sat: self.max_ecash_spend,
             fee_base_sat: self.fee_base,
             fee_ppm: self.fee_ppm,
             min_depth: self.resolved_min_depth(profile),
             max_expiry_blocks: self.max_expiry_blocks,
             min_confirmations: self.min_confirmations,
-            modes: vec![RoundMode::CoinJoin, RoundMode::PayJoin],
+            modes: vec![
+                RoundMode::CoinJoin,
+                RoundMode::PayJoin,
+                RoundMode::ChangeSweep,
+            ],
             require_podle: !self.no_podle,
             refuse_signing_for_test: false,
             state_db_path: Some(self.resolved_state_db()),
             reservation_ttl_secs: self.reservation_ttl,
+            sweep_sign_timeout_secs: self.sweep_sign_timeout_secs,
+            conflict_fee_sat: self.conflict_fee_sat,
         }
     }
 }
@@ -304,6 +329,7 @@ async fn main() -> anyhow::Result<()> {
             min_equal_sat: cfg.min_equal_sat,
             max_equal_sat: cfg.max_equal_sat,
             max_ecash_change_sat: cfg.max_ecash_change_sat,
+            max_ecash_spend_sat: args.max_ecash_spend.unwrap_or(0),
             fee_base_sat: cfg.fee_base_sat,
             fee_ppm: cfg.fee_ppm,
             min_depth: cfg.min_depth,
@@ -477,20 +503,30 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
 
+                    // `poll_settlements` settles incoming owed locks AND advances/recovers outgoing
+                    // Change-Sweep locks in a single pass.
                     match poll_maker.poll_settlements().await {
                         Ok(settled) => {
+                            let headroom_sat = poll_maker.available_headroom_sat();
+                            let available_ecash_spend_sat = poll_maker.available_ecash_spend_sat();
                             for owed in settled {
                                 tracing::info!(
                                     lock_id = %owed.id,
                                     amount = %owed.amount,
                                     branch = ?owed.settled,
-                                    headroom_sat = poll_maker.available_headroom_sat(),
+                                    headroom_sat,
+                                    available_ecash_spend_sat,
                                     "settled owed tx-lock"
                                 );
                             }
+                            tracing::debug!(
+                                headroom_sat,
+                                available_ecash_spend_sat,
+                                "completed settlement & outgoing sweep poll"
+                            );
                         }
                         Err(err) => {
-                            tracing::warn!(%err, "failed to poll owed tx-lock settlements");
+                            tracing::warn!(%err, "failed to poll tx-lock settlements and outgoing sweeps");
                         }
                     }
                 }
@@ -507,6 +543,7 @@ async fn main() -> anyhow::Result<()> {
             min_equal_sat = config.min_equal_sat,
             max_equal_sat = config.max_equal_sat,
             headroom_sat = maker.available_headroom_sat(),
+            available_ecash_spend_sat = maker.available_ecash_spend_sat(),
             min_depth = config.min_depth,
             require_podle = config.require_podle,
             poll_secs = args.poll_secs,
@@ -558,6 +595,7 @@ async fn main() -> anyhow::Result<()> {
         min_equal_sat = config.min_equal_sat,
         max_equal_sat = config.max_equal_sat,
         headroom_sat = maker.available_headroom_sat(),
+        available_ecash_spend_sat = maker.available_ecash_spend_sat(),
         min_depth = config.min_depth,
         require_podle = config.require_podle,
         poll_secs = args.poll_secs,
@@ -611,6 +649,9 @@ mod tests {
         assert_eq!(cli.min_equal_sat, 100_000);
         assert_eq!(cli.max_equal_sat, 10_000_000);
         assert_eq!(cli.max_ecash_change, 500_000);
+        assert_eq!(cli.max_ecash_spend, None);
+        assert_eq!(cli.sweep_sign_timeout_secs, 60);
+        assert_eq!(cli.conflict_fee_sat, None);
         assert_eq!(cli.fee_base, 500);
         assert_eq!(cli.fee_ppm, 1_000);
         assert_eq!(cli.min_depth, None);
@@ -658,6 +699,12 @@ mod tests {
             "2000000",
             "--max-ecash-change",
             "300000",
+            "--max-ecash-spend",
+            "250000",
+            "--sweep-sign-timeout-secs",
+            "90",
+            "--conflict-fee-sat",
+            "1500",
             "--fee-base",
             "250",
             "--fee-ppm",
@@ -680,6 +727,9 @@ mod tests {
         assert_eq!(cli.maker_id.as_deref(), Some("alice-maker"));
         assert_eq!(cli.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
         assert_eq!(cli.min_depth, Some(2));
+        assert_eq!(cli.max_ecash_spend, Some(250_000));
+        assert_eq!(cli.sweep_sign_timeout_secs, 90);
+        assert_eq!(cli.conflict_fee_sat, Some(1_500));
         assert!(cli.no_podle);
         assert!(cli.allow_unprotected_dev);
         assert!(cli.print_nostr_offer);
@@ -688,6 +738,17 @@ mod tests {
         let cfg = cli.build_config(ChainProfile::Core30DefaultRegtest, "alice-maker".into());
         assert!(!cfg.require_podle);
         assert_eq!(cfg.min_depth, 2);
+        assert_eq!(cfg.max_ecash_spend_sat, Some(250_000));
+        assert_eq!(cfg.sweep_sign_timeout_secs, 90);
+        assert_eq!(cfg.conflict_fee_sat, Some(1_500));
+        assert_eq!(
+            cfg.modes,
+            vec![
+                RoundMode::CoinJoin,
+                RoundMode::PayJoin,
+                RoundMode::ChangeSweep,
+            ]
+        );
 
         let offer = MakerOffer {
             network: cfg.network,
@@ -696,6 +757,7 @@ mod tests {
             min_equal_sat: cfg.min_equal_sat,
             max_equal_sat: cfg.max_equal_sat,
             max_ecash_change_sat: cfg.max_ecash_change_sat,
+            max_ecash_spend_sat: cli.max_ecash_spend.unwrap_or(0),
             fee_base_sat: cfg.fee_base_sat,
             fee_ppm: cfg.fee_ppm,
             min_depth: cfg.min_depth,
@@ -709,6 +771,8 @@ mod tests {
         let parsed_content: MakerOffer =
             serde_json::from_str(template["content"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_content, offer);
+        assert_eq!(parsed_content.max_ecash_spend_sat, 250_000);
+        assert!(parsed_content.modes.contains(&RoundMode::ChangeSweep));
     }
 
     #[test]
@@ -787,5 +851,21 @@ mod tests {
         .unwrap();
         let err = cli_no_relays.validate().unwrap_err();
         assert!(err.to_string().contains("--no-http"));
+
+        // --sweep-sign-timeout-secs 0 is rejected.
+        let cli_zero_sweep_timeout = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--sweep-sign-timeout-secs",
+            "0",
+        ])
+        .unwrap();
+        let err = cli_zero_sweep_timeout.validate().unwrap_err();
+        assert!(err.to_string().contains("--sweep-sign-timeout-secs"));
     }
 }

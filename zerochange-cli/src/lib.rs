@@ -186,6 +186,14 @@ impl ChainSource for CliBitcoinBackend {
             Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.checkpoint(height),
         }
     }
+
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => {
+                rpc.estimate_feerate_sat_per_vb(conf_target)
+            }
+        }
+    }
 }
 
 impl BitcoinWallet for CliBitcoinBackend {
@@ -308,7 +316,9 @@ pub async fn wire_chain_checkpoints<T: Transport, C: ChainSource + 'static>(
     Ok(tip)
 }
 
-/// Configure `wallet.guard_reveals(...)` for a ZeroChange Maker accepting LiCash `tx-lock`s.
+/// Configure `wallet.guard_reveals(...)` for a ZeroChange node (Maker or Taker) accepting
+/// incoming LiCash `tx-lock`s (e.g. Maker receiving CoinJoin/TopUp locks, or Taker receiving
+/// incoming `ChangeSweep` PayJoin locks).
 ///
 /// By default (`allow_unprotected_dev == false`), wires the real Lichen graph-20+ unilateral-exit
 /// recovery contract guard via [`licash_contracts::holder::activation::guard_reveals`] so
@@ -316,7 +326,7 @@ pub async fn wire_chain_checkpoints<T: Transport, C: ChainSource + 'static>(
 ///
 /// When `allow_unprotected_dev` is explicitly enabled on a test network (`regtest`, `signet`,
 /// `mutinynet`), wires a permissive dev reveal guard for testing against dev/mock hubs.
-pub fn configure_maker_reveal_guard<T: Transport>(
+pub fn configure_reveal_guard<T: Transport>(
     wallet: &Wallet<T>,
     wallet_path: &Path,
     profile: ChainProfile,
@@ -347,6 +357,16 @@ pub fn configure_maker_reveal_guard<T: Transport>(
         "wired Lichen recovery contract reveal guard via licash-contracts"
     );
     Ok(())
+}
+
+/// Alias for [`configure_reveal_guard`] retained for Maker callers and backwards compatibility.
+pub fn configure_maker_reveal_guard<T: Transport>(
+    wallet: &Wallet<T>,
+    wallet_path: &Path,
+    profile: ChainProfile,
+    allow_unprotected_dev: bool,
+) -> anyhow::Result<()> {
+    configure_reveal_guard(wallet, wallet_path, profile, allow_unprotected_dev)
 }
 
 /// [`HeadroomProvider`] backed by live `licash-contracts` recovery contracts in a wallet file.
@@ -640,7 +660,7 @@ mod tests {
         };
         assert_eq!(headroom.available_headroom_sat(&ctx), 0);
 
-        // --allow-unprotected-dev on mainnet is strictly forbidden.
+        // --allow-unprotected-dev on mainnet is strictly forbidden for both shared and Maker helpers.
         let err = configure_maker_reveal_guard(
             &wallet,
             &wallet_path,
@@ -649,6 +669,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("forbidden on mainnet"));
+
+        let err_shared = configure_reveal_guard(
+            &wallet,
+            &wallet_path,
+            ChainProfile::Core30Mainnet,
+            true,
+        )
+        .unwrap_err();
+        assert!(err_shared.to_string().contains("forbidden on mainnet"));
 
         // --allow-unprotected-dev on test network succeeds.
         configure_maker_reveal_guard(

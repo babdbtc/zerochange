@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::hashes::Hash as _;
-use bitcoin::Amount;
+use bitcoin::{Amount, Transaction};
 use licash::spend::ChainProfile;
 use licash_api::Settled;
 use licash_wallet::{LockState, Msat};
@@ -18,12 +19,13 @@ use nostr::prelude::{Keys, PublicKey};
 use nostr_sdk::prelude::{Client, MockRelay};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use zerochange_btc::{SimChain, SimWallet};
+use zerochange_btc::{BitcoinWallet, SimChain, SimWallet};
 use zerochange_core::{
     build_nostr_client, discover_makers, CoinJoinOutcome, MakerConfig, MakerService,
-    NostrMakerNode, NostrTransport, RoundConfig, TakerClient,
+    NostrMakerNode, NostrTransport, OutgoingSweepAction, OutgoingSweepState, PayJoinConfig,
+    PayJoinDirectionPreference, RecoveryAction, RoundConfig, TakerClient, TakerRoundState,
 };
-use zerochange_proto::RoundMode;
+use zerochange_proto::{estimate_p2wpkh_tx_vbytes, PayJoinDirection, RoundMode};
 
 use common::{
     create_licash_wallet, default_maker_config, held_ecash, InProcessHub, InProcessTransport,
@@ -32,6 +34,7 @@ use common::{
 
 struct RunningNostrMaker {
     service: Arc<MakerService<InProcessTransport, SimWallet>>,
+    btc: Arc<SimWallet>,
     pubkey: PublicKey,
     client: Client,
     licash: TestWallet,
@@ -55,13 +58,30 @@ async fn spawn_nostr_maker(
     config: MakerConfig,
     funding_sat: u64,
 ) -> RunningNostrMaker {
+    spawn_nostr_maker_with_ecash(hub, sim_chain, relay_url, seed, config, funding_sat, 0).await
+}
+
+async fn spawn_nostr_maker_with_ecash(
+    hub: &Arc<InProcessHub>,
+    sim_chain: &SimChain,
+    relay_url: &str,
+    seed: u8,
+    config: MakerConfig,
+    funding_sat: u64,
+    ecash_funding_sat: u64,
+) -> RunningNostrMaker {
     let btc = Arc::new(sim_chain.new_wallet(&config.maker_id));
     sim_chain.fund(&btc, funding_sat).expect("fund maker");
     hub.sync_from_sim(sim_chain);
 
     let licash = create_licash_wallet(hub, seed, Some(sim_chain)).await;
+    if ecash_funding_sat > 0 {
+        let mint = hub.mint_payment(&licash.wallet.address(), ecash_funding_sat);
+        licash.wallet.receive(&mint).expect("maker receive ecash");
+    }
     let service = Arc::new(
-        MakerService::open(licash.wallet.clone(), btc, config).expect("MakerService::open"),
+        MakerService::open(licash.wallet.clone(), btc.clone(), config)
+            .expect("MakerService::open"),
     );
 
     let keys = Keys::generate();
@@ -85,6 +105,7 @@ async fn spawn_nostr_maker(
 
     RunningNostrMaker {
         service,
+        btc,
         pubkey,
         client,
         licash,
@@ -376,4 +397,178 @@ async fn nostr_flaky_maker_abort_and_conflict_refund() {
     for maker in makers {
         maker.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn nostr_bidirectional_zero_change_payjoin_change_sweep_and_topup() {
+    let relay = MockRelay::run().await.expect("start MockRelay");
+    let relay_url = relay.url().await.to_string();
+
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    // One Nostr-only Maker funded with 200_000 sat L1 + 50_000 sat LiCash ecash before publishing offer.
+    let mut maker_cfg = default_maker_config("nostr-payjoin-maker");
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    let maker =
+        spawn_nostr_maker_with_ecash(&hub, &sim, &relay_url, 131, maker_cfg, 200_000, 50_000).await;
+    assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(50_000));
+
+    // Taker starts with 0 LiCash ecash + 100_000 sat L1 UTXO, wired with `Some(&sim)` for incoming tx-locks.
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 100_000).expect("fund taker round 1");
+    hub.sync_from_sim(&sim);
+    let taker_licash = create_licash_wallet(&hub, 132, Some(&sim)).await;
+    assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
+
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+    let merchant_addr_1 = merchant_btc.new_address();
+
+    let taker_nostr = build_nostr_client(None, &[relay_url], None, Duration::from_secs(5))
+        .await
+        .expect("build taker nostr client");
+    wait_for_makers_on_relay(&taker_nostr, &[maker.pubkey]).await;
+
+    let transport = NostrTransport::new(
+        taker_nostr.clone(),
+        vec![], // Discover Maker via kind 38340 on MockRelay!
+        Duration::from_secs(5),
+        Duration::from_secs(15),
+    );
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+
+    // Round 1: ChangeSweep over Nostr NIP-17 (Taker starts with 0 LiCash -> 2-in/2-out zero change).
+    let r1 = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_addr_1.clone(),
+                payment_sat: 80_000,
+                direction: PayJoinDirectionPreference::ChangeSweep,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("nostr change_sweep run_payjoin");
+
+    assert_eq!(r1.direction, PayJoinDirection::ChangeSweep);
+    assert_eq!(r1.miner_fee_sat, 2 * estimate_p2wpkh_tx_vbytes(2, 2));
+    let tx1: Transaction = deserialize_hex(&r1.tx_hex).expect("deserialize tx1");
+    assert_eq!(tx1.compute_txid(), r1.txid);
+    assert_eq!(tx1.input.len(), 2);
+    assert_eq!(tx1.output.len(), 2);
+    assert_eq!(r1.maker_output_sat, 200_000 + r1.delta_sat);
+
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let r1_taker_settled = taker.poll_owed_locks().await.expect("r1 taker settle");
+    assert_eq!(r1_taker_settled.len(), 1);
+    assert_eq!(r1_taker_settled[0].settled, Some(Settled::Pay));
+
+    let r1_maker_updates = maker
+        .service
+        .poll_outgoing_sweeps()
+        .await
+        .expect("r1 maker settle");
+    assert_eq!(r1_maker_updates.len(), 1);
+    assert_eq!(
+        r1_maker_updates[0].current_state,
+        OutgoingSweepState::SettledPaid
+    );
+    assert!(matches!(
+        &r1_maker_updates[0].action,
+        OutgoingSweepAction::SettledPaid { txid, .. } if txid == &r1.txid.to_string()
+    ));
+    assert!(maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active sweeps")
+        .is_empty());
+
+    let taker_ecash_after_r1 = held_ecash(&taker_licash.wallet);
+    let maker_ecash_after_r1 = held_ecash(&maker.licash.wallet);
+    assert_eq!(taker_ecash_after_r1, Msat::sats(r1.offchain_payout_sat));
+    assert!(taker_ecash_after_r1 > Msat::sats(15_000));
+    assert!(maker_ecash_after_r1 < Msat::sats(50_000));
+
+    // Round 2: TopUp over Nostr NIP-17 using Taker's freshly swept LiCash ecash -> 2-in/2-out zero change.
+    sim.fund(&taker_btc, 50_000).expect("fund taker round 2");
+    hub.sync_from_sim(&sim);
+    let merchant_addr_2 = merchant_btc.new_address();
+
+    let r2 = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_addr_2.clone(),
+                payment_sat: 60_000,
+                direction: PayJoinDirectionPreference::TopUp,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("nostr topup run_payjoin");
+
+    assert_eq!(r2.direction, PayJoinDirection::TopUp);
+    assert_eq!(r2.miner_fee_sat, 2 * estimate_p2wpkh_tx_vbytes(2, 2));
+    let tx2: Transaction = deserialize_hex(&r2.tx_hex).expect("deserialize tx2");
+    assert_eq!(tx2.compute_txid(), r2.txid);
+    assert_eq!(tx2.input.len(), 2);
+    assert_eq!(tx2.output.len(), 2);
+    assert_eq!(r2.maker_output_sat, r1.maker_output_sat - r2.delta_sat);
+
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let r2_maker_settled = maker
+        .service
+        .poll_settlements()
+        .await
+        .expect("r2 maker settle");
+    assert_eq!(r2_maker_settled.len(), 1);
+    assert_eq!(r2_maker_settled[0].settled, Some(Settled::Pay));
+
+    let r2_taker_recovered = taker.recover_rounds().await.expect("r2 taker recover");
+    assert_eq!(r2_taker_recovered.len(), 1);
+    assert_eq!(
+        r2_taker_recovered[0].current_state,
+        TakerRoundState::SettledPaid
+    );
+    assert!(matches!(
+        &r2_taker_recovered[0].action,
+        RecoveryAction::SettledPaid { txid, .. } if txid == &r2.txid.to_string()
+    ));
+
+    // Maker refilled its LiCash ecash inventory, and both Merchant + Maker L1 UTXOs match.
+    let maker_ecash_after_r2 = held_ecash(&maker.licash.wallet);
+    assert!(maker_ecash_after_r2 > maker_ecash_after_r1);
+    assert_eq!(
+        maker_ecash_after_r2,
+        maker_ecash_after_r1 + Msat::sats(r2.offchain_payout_sat)
+    );
+
+    let merchant_utxos = merchant_btc.list_unspent(1).await.expect("merchant utxos");
+    let mut merchant_amounts: Vec<u64> = merchant_utxos.iter().map(|u| u.amount_sat).collect();
+    merchant_amounts.sort_unstable();
+    assert_eq!(merchant_amounts, vec![60_000, 80_000]);
+
+    let maker_utxos = maker.btc.list_unspent(1).await.expect("maker utxos");
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].amount_sat, r2.maker_output_sat);
+
+    taker_nostr.shutdown().await;
+    maker.shutdown().await;
 }

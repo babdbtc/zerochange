@@ -10,7 +10,7 @@ use std::pin::Pin;
 
 use zerochange_proto::{
     AbortRequest, AbortResponse, FillRequest, MakerFillResponse, MakerOffer, SignRequest,
-    SignResponse,
+    SignResponse, SweepFinalizeRequest, SweepFinalizeResponse, SweepLockRequest, SweepLockResponse,
 };
 
 use crate::CoreError;
@@ -51,6 +51,22 @@ pub trait RoundSession: Send + Sync {
         peer: &Self::Peer,
         req: &AbortRequest,
     ) -> BoxFuture<'_, Result<AbortResponse, CoreError>>;
+
+    /// Change-Sweep step 2: sends the unsigned 2-output PayJoin PSBT so `peer` can create an
+    /// outgoing LiCash `tx-lock` paying the Taker.
+    fn sweep_lock(
+        &self,
+        peer: &Self::Peer,
+        req: &SweepLockRequest,
+    ) -> BoxFuture<'_, Result<SweepLockResponse, CoreError>>;
+
+    /// Change-Sweep step 3: sends the Taker-signed partial PSBT so `peer` can counter-sign,
+    /// finalize, and broadcast the PayJoin transaction.
+    fn sweep_finalize(
+        &self,
+        peer: &Self::Peer,
+        req: &SweepFinalizeRequest,
+    ) -> BoxFuture<'_, Result<SweepFinalizeResponse, CoreError>>;
 
     /// Releases any session resources (e.g. unsubscribing ephemeral Nostr relay filters).
     fn close(&self) -> BoxFuture<'_, ()>;

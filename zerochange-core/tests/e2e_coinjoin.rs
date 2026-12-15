@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitcoin::consensus::encode::deserialize_hex;
 use bitcoin::hashes::Hash as _;
 use bitcoin::{Address, Amount, Network, OutPoint, Transaction, TxOut, Txid};
 use licash::spend::ChainProfile;
@@ -22,11 +23,13 @@ use zerochange_btc::{
 };
 use zerochange_core::{
     CoinJoinOutcome, HeadroomContext, HeadroomProvider, HttpTransport, MakerConfig, MakerService,
+    OutgoingSweepAction, OutgoingSweepState, PayJoinConfig, PayJoinDirectionPreference,
     RecoveryAction, RoundConfig, TakerClient, TakerRoundState,
 };
 use zerochange_proto::{
-    build_changeless_coinjoin, psbt_to_base64, AbortRequest, FillRequest, MakerContribution,
-    MakerFillResponse, PodleProof, RoundMode, SignRequest, TakerContribution, UtxoRef,
+    build_changeless_coinjoin, estimate_p2wpkh_tx_vbytes, psbt_to_base64, AbortRequest,
+    FillRequest, MakerContribution, MakerFillResponse, PayJoinDirection, PodleProof, RoundMode,
+    SignRequest, TakerContribution, UtxoRef,
 };
 
 use common::{
@@ -501,6 +504,7 @@ async fn podle_replay_and_headroom_enforcement() {
         mode: RoundMode::CoinJoin,
         hub: HUB_URL.to_string(),
         equal_sat: 5_000_000,
+        target_delta_sat: None,
         podle: Some(podle_1),
     };
     let resp_1 = http
@@ -531,6 +535,7 @@ async fn podle_replay_and_headroom_enforcement() {
         mode: RoundMode::CoinJoin,
         hub: HUB_URL.to_string(),
         equal_sat: 5_000_000,
+        target_delta_sat: None,
         podle: Some(podle_replay),
     };
     let resp_replay = http
@@ -557,6 +562,7 @@ async fn podle_replay_and_headroom_enforcement() {
         mode: RoundMode::CoinJoin,
         hub: HUB_URL.to_string(),
         equal_sat: 4_900_000,
+        target_delta_sat: None,
         podle: Some(podle_fresh),
     };
     let resp_headroom = http
@@ -608,6 +614,7 @@ async fn abort_requires_valid_token_and_is_rejected_after_sign() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat,
+            target_delta_sat: None,
             podle: Some(podle_a),
         })
         .send()
@@ -740,6 +747,7 @@ async fn abort_requires_valid_token_and_is_rejected_after_sign() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat,
+            target_delta_sat: None,
             podle: Some(podle_b),
         })
         .send()
@@ -780,6 +788,7 @@ async fn expired_unsigned_reservation_is_pruned_and_utxo_freed() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat: 5_000_000,
+            target_delta_sat: None,
             podle: Some(podle_a),
         })
         .send()
@@ -820,6 +829,7 @@ async fn expired_unsigned_reservation_is_pruned_and_utxo_freed() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat: 5_000_000,
+            target_delta_sat: None,
             podle: Some(podle_b),
         })
         .send()
@@ -947,6 +957,7 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat,
+            target_delta_sat: None,
             podle: Some(podle_replay),
         })
         .send()
@@ -992,6 +1003,10 @@ impl ChainSource for FailingBroadcastChain {
         height: u32,
     ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
         ChainSource::checkpoint(&self.inner, height)
+    }
+
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+        ChainSource::estimate_feerate_sat_per_vb(&self.inner, conf_target)
     }
 }
 
@@ -1130,6 +1145,7 @@ async fn maker_rejects_psbt_spending_unoffered_maker_utxo() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat,
+            target_delta_sat: None,
             podle: Some(podle),
         })
         .await
@@ -1252,6 +1268,7 @@ async fn concurrent_sign_and_abort_requests_cannot_race() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat,
+            target_delta_sat: None,
             podle: Some(podle),
         })
         .await
@@ -1382,6 +1399,7 @@ async fn custom_headroom_provider_overrides_static_cap() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat: 5_000_000,
+            target_delta_sat: None,
             podle: None,
         })
         .await
@@ -1397,6 +1415,7 @@ async fn custom_headroom_provider_overrides_static_cap() {
             mode: RoundMode::CoinJoin,
             hub: HUB_URL.to_string(),
             equal_sat: 5_000_000,
+            target_delta_sat: None,
             podle: None,
         })
         .await
@@ -1674,6 +1693,10 @@ impl ChainSource for HangOnBroadcastChain {
         height: u32,
     ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
         ChainSource::checkpoint(&self.inner, height)
+    }
+
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+        ChainSource::estimate_feerate_sat_per_vb(&self.inner, conf_target)
     }
 }
 
@@ -2069,4 +2092,696 @@ async fn taker_failed_lock_tx_before_cert_marks_round_abandoned() {
     assert!(rounds[0].last_error.is_some());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn change_sweep_payjoin_zero_change_from_zero_ecash() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    // Taker starts with 0 LiCash ecash and a single 100_000 sat UTXO.
+    // Wire `Some(&sim)` so Taker's LiCash wallet has reveal guards + checkpoints for incoming tx-locks.
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 100_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 201, Some(&sim)).await;
+    assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
+
+    // Maker starts with 200_000 sat L1 UTXO and 50_000 sat LiCash ecash.
+    let mut maker_cfg = default_maker_config("sweep-maker");
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    let maker = spawn_maker(&hub, &sim, 202, maker_cfg, 200_000).await;
+    let maker_mint = hub.mint_payment(&maker.licash.wallet.address(), 50_000);
+    maker
+        .licash
+        .wallet
+        .receive(&maker_mint)
+        .expect("maker receive ecash");
+
+    // Merchant is a fresh address on a separate wallet.
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+    let merchant_addr = merchant_btc.new_address();
+
+    let transport =
+        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+
+    let payment_sat = 80_000u64;
+    let outcome = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_addr.clone(),
+                payment_sat,
+                direction: PayJoinDirectionPreference::ChangeSweep,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("change_sweep run_payjoin");
+
+    assert_eq!(outcome.direction, PayJoinDirection::ChangeSweep);
+    assert_eq!(outcome.payment_sat, payment_sat);
+    assert_eq!(
+        outcome.miner_fee_sat,
+        2 * estimate_p2wpkh_tx_vbytes(2, 2),
+        "dynamic feerate estimation should use SimChain default 2 sat/vB for 2-in/2-out P2WPKH"
+    );
+
+    let tx: Transaction = deserialize_hex(&outcome.tx_hex).expect("deserialize payjoin tx");
+    assert_eq!(tx.compute_txid(), outcome.txid);
+    assert_eq!(tx.input.len(), 2, "expected exact 2 inputs");
+    assert_eq!(tx.output.len(), 2, "expected exact 2 outputs (zero change)");
+
+    let expected_maker_out = 200_000 + outcome.delta_sat;
+    assert_eq!(outcome.maker_output_sat, expected_maker_out);
+
+    let merchant_outs: Vec<u64> = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey == merchant_addr.script_pubkey())
+        .map(|o| o.value.to_sat())
+        .collect();
+    assert_eq!(merchant_outs, vec![payment_sat]);
+
+    let other_outs: Vec<u64> = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey != merchant_addr.script_pubkey())
+        .map(|o| o.value.to_sat())
+        .collect();
+    assert_eq!(other_outs, vec![expected_maker_out]);
+
+    // Mine 2 blocks (1 confirmation + 1 burial depth) and sync hub.
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let taker_settled = taker
+        .poll_owed_locks()
+        .await
+        .expect("taker poll_owed_locks");
+    assert_eq!(taker_settled.len(), 1);
+    assert_eq!(taker_settled[0].settled, Some(Settled::Pay));
+
+    let maker_updates = maker
+        .service
+        .poll_outgoing_sweeps()
+        .await
+        .expect("maker poll_outgoing_sweeps");
+    assert_eq!(maker_updates.len(), 1);
+    assert_eq!(maker_updates[0].current_state, OutgoingSweepState::SettledPaid);
+    assert!(matches!(
+        &maker_updates[0].action,
+        OutgoingSweepAction::SettledPaid { txid, .. } if txid == &outcome.txid.to_string()
+    ));
+
+    // Taker now owns its swept change privately in LiCash ecash.
+    assert_eq!(
+        held_ecash(&taker_licash.wallet),
+        Msat::sats(outcome.offchain_payout_sat)
+    );
+
+    // Merchant sees confirmed 80_000 sat UTXO.
+    let merchant_utxos = merchant_btc.list_unspent(1).await.expect("merchant utxos");
+    assert_eq!(merchant_utxos.len(), 1);
+    assert_eq!(merchant_utxos[0].amount_sat, payment_sat);
+
+    // Maker sees confirmed (200_000 + delta_sat) UTXO and its sweep reservation is released.
+    let maker_utxos = maker.btc.list_unspent(1).await.expect("maker utxos");
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].amount_sat, expected_maker_out);
+    assert!(
+        maker
+            .service
+            .active_outgoing_sweeps()
+            .expect("active_outgoing_sweeps")
+            .is_empty(),
+        "maker UTXO reservation must be released after sweep settlement"
+    );
+}
+
+#[tokio::test]
+async fn topup_payjoin_zero_change_2in_2out() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    // Taker starts with a 50_000 sat UTXO and 50_000 sat LiCash ecash.
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 50_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 203, Some(&sim)).await;
+    let taker_mint = hub.mint_payment(&taker_licash.wallet.address(), 50_000);
+    taker_licash
+        .wallet
+        .receive(&taker_mint)
+        .expect("taker receive ecash");
+
+    // Maker starts with a 200_000 sat UTXO and 0 LiCash ecash.
+    let mut maker_cfg = default_maker_config("topup-maker");
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    let maker = spawn_maker(&hub, &sim, 204, maker_cfg, 200_000).await;
+    assert_eq!(held_ecash(&maker.licash.wallet), Msat::ZERO);
+
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+    let merchant_addr = merchant_btc.new_address();
+
+    let transport =
+        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+
+    let payment_sat = 80_000u64;
+    let outcome = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_addr.clone(),
+                payment_sat,
+                direction: PayJoinDirectionPreference::TopUp,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("topup run_payjoin");
+
+    assert_eq!(outcome.direction, PayJoinDirection::TopUp);
+    assert_eq!(outcome.payment_sat, payment_sat);
+    assert_eq!(
+        outcome.offchain_payout_sat,
+        outcome.delta_sat + outcome.maker_fee_sat
+    );
+    assert_eq!(
+        outcome.miner_fee_sat,
+        2 * estimate_p2wpkh_tx_vbytes(2, 2)
+    );
+
+    let tx: Transaction = deserialize_hex(&outcome.tx_hex).expect("deserialize payjoin tx");
+    assert_eq!(tx.compute_txid(), outcome.txid);
+    assert_eq!(tx.input.len(), 2, "expected exact 2 inputs");
+    assert_eq!(tx.output.len(), 2, "expected exact 2 outputs (zero change)");
+
+    let expected_maker_out = 200_000 - outcome.delta_sat;
+    assert_eq!(outcome.maker_output_sat, expected_maker_out);
+
+    let merchant_outs: Vec<u64> = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey == merchant_addr.script_pubkey())
+        .map(|o| o.value.to_sat())
+        .collect();
+    assert_eq!(merchant_outs, vec![payment_sat]);
+
+    let other_outs: Vec<u64> = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey != merchant_addr.script_pubkey())
+        .map(|o| o.value.to_sat())
+        .collect();
+    assert_eq!(other_outs, vec![expected_maker_out]);
+
+    // Mine 2 blocks and sync hub.
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    // Settle Maker and Taker.
+    let maker_settled = maker
+        .service
+        .poll_settlements()
+        .await
+        .expect("maker poll_settlements");
+    assert_eq!(maker_settled.len(), 1);
+    assert_eq!(maker_settled[0].settled, Some(Settled::Pay));
+
+    let taker_recovered = taker
+        .recover_rounds()
+        .await
+        .expect("taker recover_rounds");
+    assert_eq!(taker_recovered.len(), 1);
+    assert_eq!(taker_recovered[0].current_state, TakerRoundState::SettledPaid);
+    assert!(matches!(
+        &taker_recovered[0].action,
+        RecoveryAction::SettledPaid { txid, .. } if txid == &outcome.txid.to_string()
+    ));
+
+    // Verify balances and UTXOs.
+    assert_eq!(
+        held_ecash(&maker.licash.wallet),
+        Msat::sats(outcome.offchain_payout_sat)
+    );
+
+    let merchant_utxos = merchant_btc.list_unspent(1).await.expect("merchant utxos");
+    assert_eq!(merchant_utxos.len(), 1);
+    assert_eq!(merchant_utxos[0].amount_sat, payment_sat);
+
+    let maker_utxos = maker.btc.list_unspent(1).await.expect("maker utxos");
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].amount_sat, expected_maker_out);
+}
+
+#[tokio::test]
+async fn bidirectional_maker_self_rebalancing_auto_payjoin() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    // One Maker starts with 200_000 sat L1 UTXO + 50_000 sat LiCash ecash.
+    let mut maker_cfg = default_maker_config("rebalance-maker");
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    let maker = spawn_maker(&hub, &sim, 205, maker_cfg, 200_000).await;
+    let maker_mint = hub.mint_payment(&maker.licash.wallet.address(), 50_000);
+    maker
+        .licash
+        .wallet
+        .receive(&maker_mint)
+        .expect("maker receive ecash");
+    assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(50_000));
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 100_000).expect("fund taker round 1");
+    hub.sync_from_sim(&sim);
+    let taker_licash = create_licash_wallet(&hub, 206, Some(&sim)).await;
+    assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
+
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+    let transport =
+        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+
+    // Round 1: Taker has 0 ecash + 100_000 sat UTXO, pays 80_000 sat with Auto -> ChangeSweep!
+    let r1 = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_btc.new_address(),
+                payment_sat: 80_000,
+                direction: PayJoinDirectionPreference::Auto,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("round 1 auto payjoin");
+
+    assert_eq!(
+        r1.direction,
+        PayJoinDirection::ChangeSweep,
+        "Auto must pick ChangeSweep when Taker has excess L1 and 0 ecash"
+    );
+    let tx1: Transaction = deserialize_hex(&r1.tx_hex).expect("deserialize tx1");
+    assert_eq!(tx1.input.len(), 2);
+    assert_eq!(tx1.output.len(), 2);
+
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let r1_taker_settled = taker.poll_owed_locks().await.expect("r1 taker settle");
+    assert_eq!(r1_taker_settled.len(), 1);
+    assert_eq!(r1_taker_settled[0].settled, Some(Settled::Pay));
+
+    let r1_maker_updates = maker
+        .service
+        .poll_outgoing_sweeps()
+        .await
+        .expect("r1 maker settle");
+    assert_eq!(r1_maker_updates.len(), 1);
+    assert_eq!(
+        r1_maker_updates[0].current_state,
+        OutgoingSweepState::SettledPaid
+    );
+
+    let maker_ecash_after_r1 = held_ecash(&maker.licash.wallet);
+    let taker_ecash_after_r1 = held_ecash(&taker_licash.wallet);
+    assert!(
+        maker_ecash_after_r1 < Msat::sats(50_000),
+        "maker ecash should decrease after ChangeSweep: got {maker_ecash_after_r1:?}"
+    );
+    assert!(
+        taker_ecash_after_r1 > Msat::sats(15_000),
+        "taker should receive > 15_000 sat swept ecash: got {taker_ecash_after_r1:?}"
+    );
+    assert_eq!(taker_ecash_after_r1, Msat::sats(r1.offchain_payout_sat));
+
+    // Round 2: Fund Taker with a 50_000 sat UTXO and pay 60_000 sat with Auto -> TopUp using swept ecash!
+    sim.fund(&taker_btc, 50_000).expect("fund taker round 2");
+    hub.sync_from_sim(&sim);
+
+    let r2 = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_btc.new_address(),
+                payment_sat: 60_000,
+                direction: PayJoinDirectionPreference::Auto,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect("round 2 auto payjoin");
+
+    assert_eq!(
+        r2.direction,
+        PayJoinDirection::TopUp,
+        "Auto must pick TopUp when Taker UTXO < payment_sat and has swept ecash"
+    );
+    let tx2: Transaction = deserialize_hex(&r2.tx_hex).expect("deserialize tx2");
+    assert_eq!(tx2.input.len(), 2);
+    assert_eq!(tx2.output.len(), 2);
+
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let r2_maker_settled = maker
+        .service
+        .poll_settlements()
+        .await
+        .expect("r2 maker settle");
+    assert_eq!(r2_maker_settled.len(), 1);
+    assert_eq!(r2_maker_settled[0].settled, Some(Settled::Pay));
+
+    let r2_taker_recovered = taker.recover_rounds().await.expect("r2 taker recover");
+    assert_eq!(r2_taker_recovered.len(), 1);
+    assert_eq!(
+        r2_taker_recovered[0].current_state,
+        TakerRoundState::SettledPaid
+    );
+
+    // Maker self-rebalanced its LiCash ecash inventory upward!
+    let maker_ecash_after_r2 = held_ecash(&maker.licash.wallet);
+    assert!(
+        maker_ecash_after_r2 > maker_ecash_after_r1,
+        "maker ecash should increase after TopUp: before={maker_ecash_after_r1:?}, after={maker_ecash_after_r2:?}"
+    );
+    assert_eq!(
+        maker_ecash_after_r2,
+        maker_ecash_after_r1 + Msat::sats(r2.offchain_payout_sat)
+    );
+}
+
+#[tokio::test]
+async fn change_sweep_flaky_taker_triggers_maker_conflict_refund() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    // Maker with immediate sweep_sign_timeout_secs = 0, funded with 200_000 L1 + 50_000 LiCash.
+    let mut maker_cfg = default_maker_config("flaky-sweep-maker");
+    maker_cfg.sweep_sign_timeout_secs = 0;
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    let maker = spawn_maker(&hub, &sim, 207, maker_cfg, 200_000).await;
+    let maker_initial_utxo = maker.btc.list_unspent(1).await.expect("maker initial utxo")[0].clone();
+    let maker_mint = hub.mint_payment(&maker.licash.wallet.address(), 50_000);
+    maker
+        .licash
+        .wallet
+        .receive(&maker_mint)
+        .expect("maker receive ecash");
+
+    // Taker funded with 100_000 L1 and wired with `Some(&sim)`, skipping sweep finalize.
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    let taker_initial_utxo = sim.fund(&taker_btc, 100_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 208, Some(&sim)).await;
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+
+    let transport =
+        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+    taker.set_skip_sweep_finalize_for_test(true);
+
+    let err = taker
+        .run_payjoin(
+            &transport,
+            &PayJoinConfig {
+                hub_url: HUB_URL.to_string(),
+                recipient_address: merchant_btc.new_address(),
+                payment_sat: 80_000,
+                direction: PayJoinDirectionPreference::ChangeSweep,
+                miner_fee_sat: None,
+                conflict_fee_sat: None,
+                lock_expiry_blocks: 30,
+                min_depth: 1,
+                min_confirmations: 1,
+            },
+        )
+        .await
+        .expect_err("flaky taker skipping finalize should return an error");
+    assert!(
+        err.to_string().contains("sweep finalize skipped for test"),
+        "unexpected error: {err}"
+    );
+
+    // Maker has 1 active outgoing sweep in Locked state.
+    let active = maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active_outgoing_sweeps");
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].state, OutgoingSweepState::Locked);
+    let expected_conflict_txid = active[0].conflict_txid;
+
+    // First poll broadcasts Maker's pre-signed conflict tx because sign_deadline elapsed.
+    let pass1 = maker
+        .service
+        .poll_outgoing_sweeps()
+        .await
+        .expect("maker poll pass 1");
+    assert_eq!(pass1.len(), 1);
+    assert_eq!(pass1[0].previous_state, OutgoingSweepState::Locked);
+    assert_eq!(pass1[0].current_state, OutgoingSweepState::ConflictBroadcast);
+    assert!(matches!(
+        &pass1[0].action,
+        OutgoingSweepAction::BroadcastConflict { conflict_txid, .. }
+            if conflict_txid == &expected_conflict_txid.to_string()
+    ));
+    assert_eq!(sim.mempool_len(), 1, "maker conflict tx must be in mempool");
+
+    // Mine 2 blocks + sync hub -> second poll settles Refunded!
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let pass2 = maker
+        .service
+        .poll_outgoing_sweeps()
+        .await
+        .expect("maker poll pass 2");
+    assert_eq!(pass2.len(), 1);
+    assert_eq!(pass2[0].current_state, OutgoingSweepState::SettledRefunded);
+    assert!(matches!(
+        &pass2[0].action,
+        OutgoingSweepAction::SettledRefunded { .. }
+    ));
+    assert!(maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active sweeps after refund")
+        .is_empty());
+
+    // Maker's L1 UTXO moved to its conflict refund address.
+    let maker_utxos = maker.btc.list_unspent(1).await.expect("maker utxos after refund");
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].outpoint.txid, expected_conflict_txid);
+    assert_ne!(maker_utxos[0].outpoint, maker_initial_utxo.outpoint);
+
+    // Taker's 100_000 sat UTXO is still unspent.
+    let taker_utxos = taker_btc.list_unspent(1).await.expect("taker utxos");
+    assert_eq!(taker_utxos.len(), 1);
+    assert_eq!(taker_utxos[0].outpoint, taker_initial_utxo.outpoint);
+    assert_eq!(taker_utxos[0].amount_sat, 100_000);
+
+    // Maker's LiCash ecash was refunded (minus small HUB_FEE) and Taker received 0 ecash.
+    let taker_settled = taker.poll_owed_locks().await.expect("taker poll owed");
+    assert_eq!(taker_settled.len(), 1);
+    assert_eq!(taker_settled[0].settled, Some(Settled::Refund));
+    assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
+    assert!(
+        held_ecash(&maker.licash.wallet) > Msat::sats(49_000),
+        "maker ecash should be refunded: got {:?}",
+        held_ecash(&maker.licash.wallet)
+    );
+}
+
+#[tokio::test]
+async fn change_sweep_maker_crash_recovery_after_lock_refunds_via_conflict() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let maker_db_dir = tempfile::tempdir().expect("maker tempdir");
+    let maker_db_path = maker_db_dir.path().join("maker.sqlite");
+
+    let mut maker_cfg = default_maker_config("crash-sweep-maker");
+    maker_cfg.sweep_sign_timeout_secs = 0;
+    maker_cfg.fee_base_sat = 500;
+    maker_cfg.fee_ppm = 500;
+    maker_cfg.min_depth = 1;
+    maker_cfg.state_db_path = Some(maker_db_path.clone());
+
+    let maker_btc = Arc::new(sim.new_wallet(&maker_cfg.maker_id));
+    let maker_initial_utxo = sim.fund(&maker_btc, 200_000).expect("fund maker");
+    hub.sync_from_sim(&sim);
+
+    let maker_licash = create_licash_wallet(&hub, 209, Some(&sim)).await;
+    let maker_mint = hub.mint_payment(&maker_licash.wallet.address(), 50_000);
+    maker_licash
+        .wallet
+        .receive(&maker_mint)
+        .expect("maker receive ecash");
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    let taker_initial_utxo = sim.fund(&taker_btc, 100_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+    let taker_licash = create_licash_wallet(&hub, 210, Some(&sim)).await;
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+
+    // Run Maker #1, let flaky Taker skip finalize after Maker persists the Locked sweep, then crash Maker #1.
+    let expected_conflict_txid = {
+        let service = Arc::new(
+            MakerService::open(
+                maker_licash.wallet.clone(),
+                maker_btc.clone(),
+                maker_cfg.clone(),
+            )
+            .expect("MakerService::open"),
+        );
+        let router = service.clone().router();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind localhost");
+        let addr = listener.local_addr().expect("local_addr");
+        let url = format!("http://{addr}");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let transport = HttpTransport::direct(vec![url]).expect("HttpTransport::direct");
+        let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+        taker.set_skip_sweep_finalize_for_test(true);
+
+        let err = taker
+            .run_payjoin(
+                &transport,
+                &PayJoinConfig {
+                    hub_url: HUB_URL.to_string(),
+                    recipient_address: merchant_btc.new_address(),
+                    payment_sat: 80_000,
+                    direction: PayJoinDirectionPreference::ChangeSweep,
+                    miner_fee_sat: None,
+                    conflict_fee_sat: None,
+                    lock_expiry_blocks: 30,
+                    min_depth: 1,
+                    min_confirmations: 1,
+                },
+            )
+            .await
+            .expect_err("flaky taker should error after sweep lock");
+        assert!(
+            err.to_string().contains("sweep finalize skipped for test"),
+            "unexpected error: {err}"
+        );
+
+        let active = service
+            .active_outgoing_sweeps()
+            .expect("active_outgoing_sweeps before crash");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].state, OutgoingSweepState::Locked);
+        let conflict_txid = active[0].conflict_txid;
+
+        // Simulate hard Maker crash: abort HTTP server and drop original MakerService.
+        server_task.abort();
+        let _ = server_task.await;
+        drop(service);
+        conflict_txid
+    };
+
+    // Instantiate a brand-new MakerService against the same SQLite DB, Wallet, and SimWallet.
+    let recovered_maker = MakerService::open(
+        maker_licash.wallet.clone(),
+        maker_btc.clone(),
+        maker_cfg,
+    )
+    .expect("recovered MakerService::open");
+
+    let persisted = recovered_maker
+        .active_outgoing_sweeps()
+        .expect("recovered active_outgoing_sweeps");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].state, OutgoingSweepState::Locked);
+    assert_eq!(persisted[0].conflict_txid, expected_conflict_txid);
+
+    // First poll broadcasts the persisted conflict tx from SQLite.
+    let pass1 = recovered_maker
+        .poll_outgoing_sweeps()
+        .await
+        .expect("recovered poll pass 1");
+    assert_eq!(pass1.len(), 1);
+    assert_eq!(pass1[0].previous_state, OutgoingSweepState::Locked);
+    assert_eq!(pass1[0].current_state, OutgoingSweepState::ConflictBroadcast);
+    assert!(matches!(
+        &pass1[0].action,
+        OutgoingSweepAction::BroadcastConflict { conflict_txid, .. }
+            if conflict_txid == &expected_conflict_txid.to_string()
+    ));
+    assert_eq!(sim.mempool_len(), 1, "persisted conflict tx must be in mempool");
+
+    // Mine 2 blocks + sync hub -> second poll settles Refunded and frees UTXO!
+    sim.mine(2);
+    hub.sync_from_sim(&sim);
+
+    let pass2 = recovered_maker
+        .poll_outgoing_sweeps()
+        .await
+        .expect("recovered poll pass 2");
+    assert_eq!(pass2.len(), 1);
+    assert_eq!(pass2[0].current_state, OutgoingSweepState::SettledRefunded);
+    assert!(matches!(
+        &pass2[0].action,
+        OutgoingSweepAction::SettledRefunded { .. }
+    ));
+    assert!(recovered_maker
+        .active_outgoing_sweeps()
+        .expect("active sweeps after recovery")
+        .is_empty());
+
+    // Verify Maker L1 UTXO moved to conflict tx, Taker UTXO untouched, and Maker ecash refunded.
+    let maker_utxos = maker_btc.list_unspent(1).await.expect("maker utxos");
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].outpoint.txid, expected_conflict_txid);
+    assert_ne!(maker_utxos[0].outpoint, maker_initial_utxo.outpoint);
+
+    let taker_utxos = taker_btc.list_unspent(1).await.expect("taker utxos");
+    assert_eq!(taker_utxos.len(), 1);
+    assert_eq!(taker_utxos[0].outpoint, taker_initial_utxo.outpoint);
+
+    assert!(
+        held_ecash(&maker_licash.wallet) > Msat::sats(49_000),
+        "recovered maker ecash should be refunded: got {:?}",
+        held_ecash(&maker_licash.wallet)
+    );
+    assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
 }

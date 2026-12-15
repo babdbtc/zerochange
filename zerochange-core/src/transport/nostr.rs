@@ -21,7 +21,8 @@ use uuid::Uuid;
 use zerochange_btc::BitcoinBackend;
 use zerochange_proto::{
     AbortRequest, AbortResponse, FillRequest, MakerFillResponse, MakerOffer, SignRequest,
-    SignResponse, NOSTR_OFFER_KIND,
+    SignResponse, SweepFinalizeRequest, SweepFinalizeResponse, SweepLockRequest, SweepLockResponse,
+    NOSTR_OFFER_KIND,
 };
 
 use crate::maker::MakerService;
@@ -52,6 +53,14 @@ pub enum NostrRpcRequest {
         req_id: String,
         request: AbortRequest,
     },
+    SweepLock {
+        req_id: String,
+        request: SweepLockRequest,
+    },
+    SweepFinalize {
+        req_id: String,
+        request: SweepFinalizeRequest,
+    },
 }
 
 impl NostrRpcRequest {
@@ -60,7 +69,9 @@ impl NostrRpcRequest {
         match self {
             Self::Fill { req_id, .. }
             | Self::Sign { req_id, .. }
-            | Self::Abort { req_id, .. } => req_id,
+            | Self::Abort { req_id, .. }
+            | Self::SweepLock { req_id, .. }
+            | Self::SweepFinalize { req_id, .. } => req_id,
         }
     }
 }
@@ -81,6 +92,14 @@ pub enum NostrRpcResponse {
         req_id: String,
         response: AbortResponse,
     },
+    SweepLock {
+        req_id: String,
+        response: SweepLockResponse,
+    },
+    SweepFinalize {
+        req_id: String,
+        response: SweepFinalizeResponse,
+    },
     Error {
         req_id: String,
         status: u16,
@@ -95,6 +114,8 @@ impl NostrRpcResponse {
             Self::Fill { req_id, .. }
             | Self::Sign { req_id, .. }
             | Self::Abort { req_id, .. }
+            | Self::SweepLock { req_id, .. }
+            | Self::SweepFinalize { req_id, .. }
             | Self::Error { req_id, .. } => req_id,
         }
     }
@@ -430,6 +451,26 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> NostrMakerNode<T, B> {
                     },
                 }
             }
+            NostrRpcRequest::SweepLock { req_id, request } => {
+                match self.maker.handle_sweep_lock_request(request).await {
+                    Ok(response) => NostrRpcResponse::SweepLock { req_id, response },
+                    Err(reject) => NostrRpcResponse::Error {
+                        req_id,
+                        status: reject.status,
+                        message: reject.message,
+                    },
+                }
+            }
+            NostrRpcRequest::SweepFinalize { req_id, request } => {
+                match self.maker.handle_sweep_finalize_request(request).await {
+                    Ok(response) => NostrRpcResponse::SweepFinalize { req_id, response },
+                    Err(reject) => NostrRpcResponse::Error {
+                        req_id,
+                        status: reject.status,
+                        message: reject.message,
+                    },
+                }
+            }
         }
     }
 }
@@ -715,6 +756,71 @@ impl RoundSession for NostrRpcSession {
         Box::pin(async move {
             send_gift_wrap(&self.client, &self.keys, recipient, &rpc_req).await?;
             Ok(AbortResponse { released: true })
+        })
+    }
+
+    fn sweep_lock(
+        &self,
+        peer: &PublicKey,
+        req: &SweepLockRequest,
+    ) -> BoxFuture<'_, Result<SweepLockResponse, CoreError>> {
+        let recipient = *peer;
+        let request = req.clone();
+        Box::pin(async move {
+            let req_id = Uuid::new_v4().to_string();
+            let resp = self
+                .call(recipient, NostrRpcRequest::SweepLock { req_id, request })
+                .await?;
+            match resp {
+                NostrRpcResponse::SweepLock { response, .. } => Ok(response),
+                NostrRpcResponse::Error {
+                    status, message, ..
+                } => Err(CoreError::MakerError {
+                    url: recipient.to_hex(),
+                    status: Some(status),
+                    message,
+                }),
+                other => Err(CoreError::MakerError {
+                    url: recipient.to_hex(),
+                    status: None,
+                    message: format!("unexpected NIP-17 response to sweep_lock request: {other:?}"),
+                }),
+            }
+        })
+    }
+
+    fn sweep_finalize(
+        &self,
+        peer: &PublicKey,
+        req: &SweepFinalizeRequest,
+    ) -> BoxFuture<'_, Result<SweepFinalizeResponse, CoreError>> {
+        let recipient = *peer;
+        let request = req.clone();
+        Box::pin(async move {
+            let req_id = Uuid::new_v4().to_string();
+            let resp = self
+                .call(
+                    recipient,
+                    NostrRpcRequest::SweepFinalize { req_id, request },
+                )
+                .await?;
+            match resp {
+                NostrRpcResponse::SweepFinalize { response, .. } => Ok(response),
+                NostrRpcResponse::Error {
+                    status, message, ..
+                } => Err(CoreError::MakerError {
+                    url: recipient.to_hex(),
+                    status: Some(status),
+                    message,
+                }),
+                other => Err(CoreError::MakerError {
+                    url: recipient.to_hex(),
+                    status: None,
+                    message: format!(
+                        "unexpected NIP-17 response to sweep_finalize request: {other:?}"
+                    ),
+                }),
+            }
         })
     }
 

@@ -133,6 +133,9 @@ pub trait ChainSource: Send + Sync {
     fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>>;
 
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>>;
+
+    /// Estimates a conservative confirmation feerate in sat/vB (always >= 1) for `conf_target` blocks.
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>>;
 }
 
 /// Async interface to a Bitcoin wallet capable of listing UTXOs, generating fresh addresses,
@@ -207,6 +210,10 @@ impl<C: ChainSource, W: Send + Sync> ChainSource for SplitBackend<C, W> {
 
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>> {
         self.chain.checkpoint(height)
+    }
+
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+        self.chain.estimate_feerate_sat_per_vb(conf_target)
     }
 }
 

@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 use zerochange_btc::BitcoinBackend;
 use zerochange_proto::{
     AbortRequest, AbortResponse, FillRequest, MakerFillResponse, MakerOffer, SignRequest,
-    SignResponse,
+    SignResponse, SweepFinalizeRequest, SweepFinalizeResponse, SweepLockRequest, SweepLockResponse,
 };
 
 use crate::maker::{MakerReject, MakerService};
@@ -25,8 +25,8 @@ use crate::CoreError;
 /// Default per-request HTTP timeout for [`HttpTransport`].
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Builds an [`axum::Router`] exposing `/v1/offer`, `/v1/fill`, `/v1/sign`, and `/v1/abort`
-/// backed by `service`.
+/// Builds an [`axum::Router`] exposing `/v1/offer`, `/v1/fill`, `/v1/sign`, `/v1/abort`,
+/// `/v1/sweep/lock`, and `/v1/sweep/finalize` backed by `service`.
 pub fn maker_router<T: Transport + 'static, B: BitcoinBackend + 'static>(
     service: Arc<MakerService<T, B>>,
 ) -> Router {
@@ -35,6 +35,8 @@ pub fn maker_router<T: Transport + 'static, B: BitcoinBackend + 'static>(
         .route("/v1/fill", post(handle_fill::<T, B>))
         .route("/v1/sign", post(handle_sign::<T, B>))
         .route("/v1/abort", post(handle_abort::<T, B>))
+        .route("/v1/sweep/lock", post(handle_sweep_lock::<T, B>))
+        .route("/v1/sweep/finalize", post(handle_sweep_finalize::<T, B>))
         .with_state(service)
 }
 
@@ -99,6 +101,28 @@ async fn handle_abort<T: Transport + 'static, B: BitcoinBackend + 'static>(
 ) -> Result<Json<AbortResponse>, ApiError> {
     service
         .handle_abort_request(req)
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+async fn handle_sweep_lock<T: Transport + 'static, B: BitcoinBackend + 'static>(
+    State(service): State<Arc<MakerService<T, B>>>,
+    Json(req): Json<SweepLockRequest>,
+) -> Result<Json<SweepLockResponse>, ApiError> {
+    service
+        .handle_sweep_lock_request(req)
+        .await
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
+async fn handle_sweep_finalize<T: Transport + 'static, B: BitcoinBackend + 'static>(
+    State(service): State<Arc<MakerService<T, B>>>,
+    Json(req): Json<SweepFinalizeRequest>,
+) -> Result<Json<SweepFinalizeResponse>, ApiError> {
+    service
+        .handle_sweep_finalize_request(req)
+        .await
         .map(Json)
         .map_err(ApiError::from)
 }
@@ -304,6 +328,54 @@ impl RoundSession for HttpRoundSession {
                 });
             }
             Ok(resp.json::<AbortResponse>().await?)
+        })
+    }
+
+    fn sweep_lock(
+        &self,
+        peer: &String,
+        req: &SweepLockRequest,
+    ) -> BoxFuture<'_, Result<SweepLockResponse, CoreError>> {
+        let client = self.client.clone();
+        let peer = peer.clone();
+        let req = req.clone();
+        Box::pin(async move {
+            let endpoint = format!("{}/v1/sweep/lock", peer.trim_end_matches('/'));
+            let resp = client.post(&endpoint).json(&req).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(CoreError::MakerError {
+                    url: peer,
+                    status: Some(status.as_u16()),
+                    message: body,
+                });
+            }
+            Ok(resp.json::<SweepLockResponse>().await?)
+        })
+    }
+
+    fn sweep_finalize(
+        &self,
+        peer: &String,
+        req: &SweepFinalizeRequest,
+    ) -> BoxFuture<'_, Result<SweepFinalizeResponse, CoreError>> {
+        let client = self.client.clone();
+        let peer = peer.clone();
+        let req = req.clone();
+        Box::pin(async move {
+            let endpoint = format!("{}/v1/sweep/finalize", peer.trim_end_matches('/'));
+            let resp = client.post(&endpoint).json(&req).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(CoreError::MakerError {
+                    url: peer,
+                    status: Some(status.as_u16()),
+                    message: body,
+                });
+            }
+            Ok(resp.json::<SweepFinalizeResponse>().await?)
         })
     }
 

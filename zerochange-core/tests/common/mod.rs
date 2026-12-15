@@ -382,15 +382,22 @@ pub fn default_maker_config(id: &str) -> MakerConfig {
         min_equal_sat: 1_000_000,
         max_equal_sat: 10_000_000,
         max_ecash_change_sat: 1_000_000,
+        max_ecash_spend_sat: None,
         fee_base_sat: 500,
         fee_ppm: 500,
         min_depth: 1,
         max_expiry_blocks: 60,
         min_confirmations: 1,
-        modes: vec![RoundMode::CoinJoin, RoundMode::PayJoin],
+        modes: vec![
+            RoundMode::CoinJoin,
+            RoundMode::PayJoin,
+            RoundMode::ChangeSweep,
+        ],
         require_podle: true,
         refuse_signing_for_test: false,
         state_db_path: None,
         reservation_ttl_secs: 120,
+        sweep_sign_timeout_secs: 60,
+        conflict_fee_sat: None,
     }
 }

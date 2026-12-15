@@ -15,6 +15,7 @@ use licash::chain::Transaction as LicashTransaction;
 use licash::Msat;
 use rand::seq::SliceRandom;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 
 use crate::messages::{ProtoError, RoundMode, UtxoRef, DUST_LIMIT_SAT};
 
@@ -89,6 +90,11 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
     makers: &[MakerContribution],
     rng: &mut R,
 ) -> Result<BuiltCoinJoin, ProtoError> {
+    if mode == RoundMode::ChangeSweep {
+        return Err(ProtoError::InvalidRound(
+            "use build_zero_change_payjoin for change_sweep mode".into(),
+        ));
+    }
     if equal_sat < DUST_LIMIT_SAT {
         return Err(ProtoError::InvalidRound(format!(
             "equal_sat ({equal_sat}) is below dust limit ({DUST_LIMIT_SAT})"
@@ -387,7 +393,7 @@ pub fn verify_maker_psbt(
 
     let min_equal_outputs = match mode {
         RoundMode::CoinJoin => 2,
-        RoundMode::PayJoin => 1,
+        RoundMode::PayJoin | RoundMode::ChangeSweep => 1,
     };
     if total_equal_outputs < min_equal_outputs {
         return Err(ProtoError::InvalidPsbt(format!(
@@ -398,6 +404,407 @@ pub fn verify_maker_psbt(
         return Err(ProtoError::InvalidPsbt(format!(
             "transaction must have at least 2 outputs for {mode:?}, found {}",
             psbt.unsigned_tx.output.len()
+        )));
+    }
+
+    let stripped_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
+    let parsed = LicashTransaction::parse(&stripped_bytes, MAX_LICASH_TX_BYTES)
+        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
+
+    let txid = psbt.unsigned_tx.compute_txid();
+    if parsed.txid() != txid.to_byte_array() {
+        return Err(ProtoError::LicashTx(
+            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
+        ));
+    }
+
+    Ok((txid, stripped_bytes))
+}
+
+/// Estimates the virtual size in vbytes of a SegWit v0 P2WPKH transaction.
+///
+/// Uses the exact weight formula `(42 + 272 * num_inputs + 124 * num_outputs).div_ceil(4)`
+/// with saturating arithmetic.
+pub fn estimate_p2wpkh_tx_vbytes(num_inputs: usize, num_outputs: usize) -> u64 {
+    42u64
+        .saturating_add(272u64.saturating_mul(num_inputs as u64))
+        .saturating_add(124u64.saturating_mul(num_outputs as u64))
+        .div_ceil(4)
+}
+
+/// Direction of off-chain value settlement in a Bidirectional Zero-Change PayJoin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayJoinDirection {
+    /// Taker's on-chain input sum is smaller than `payment_sat + miner_fee_sat`;
+    /// Maker shrinks its UTXO by `delta_sat` and receives `delta_sat + fee_sat` in ecash.
+    TopUp,
+    /// Taker's on-chain input sum exceeds `payment_sat + miner_fee_sat`;
+    /// Maker absorbs `delta_sat` into its UTXO and pays Taker `delta_sat - fee_sat` in ecash.
+    ChangeSweep,
+}
+
+/// Result of constructing a Bidirectional Zero-Change PayJoin PSBT (strictly 2 outputs:
+/// recipient payment and Maker output, with zero change for both parties).
+#[derive(Debug, Clone)]
+pub struct BuiltZeroChangePayJoin {
+    /// PayJoin direction (`TopUp` or `ChangeSweep`).
+    pub direction: PayJoinDirection,
+    /// Unsigned BIP-174 PSBT with `witness_utxo` populated on every input.
+    pub psbt: Psbt,
+    /// Canonical witness-stripped transaction bytes verified via `licash::chain::Transaction::parse`.
+    pub unsigned_tx_bytes: Vec<u8>,
+    /// Bitcoin transaction ID of the unsigned PayJoin transaction.
+    pub txid: Txid,
+    /// Internal byte-order txid matching `licash::chain::Transaction::txid()`.
+    pub txid_bytes: [u8; 32],
+    /// Exact on-chain delta in satoshis covered by (TopUp) or absorbed by (ChangeSweep) the Maker.
+    pub delta_sat: u64,
+    /// Maker's single on-chain output amount in satoshis.
+    pub maker_output_sat: u64,
+    /// Off-chain LiCash `tx-lock` payout in satoshis.
+    pub payout_sat: u64,
+    /// Single LiCash `tx-lock` payee `(payee_licash_address, Msat::from_sat(payout_sat))`.
+    pub payee: (LicashAddress, Msat),
+}
+
+/// Builds an unsigned Bidirectional Zero-Change PayJoin PSBT using `rand::thread_rng()`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_zero_change_payjoin(
+    direction: PayJoinDirection,
+    payment_sat: u64,
+    miner_fee_sat: u64,
+    taker_inputs: &[UtxoRef],
+    recipient_address: &Address,
+    maker_inputs: &[UtxoRef],
+    maker_output_address: &Address,
+    payee_licash_address: LicashAddress,
+    fee_sat: u64,
+) -> Result<BuiltZeroChangePayJoin, ProtoError> {
+    let mut rng = rand::thread_rng();
+    build_zero_change_payjoin_with_rng(
+        direction,
+        payment_sat,
+        miner_fee_sat,
+        taker_inputs,
+        recipient_address,
+        maker_inputs,
+        maker_output_address,
+        payee_licash_address,
+        fee_sat,
+        &mut rng,
+    )
+}
+
+/// Builds an unsigned Bidirectional Zero-Change PayJoin PSBT with an explicit RNG for
+/// deterministic input/output shuffling in tests.
+#[allow(clippy::too_many_arguments)]
+pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
+    direction: PayJoinDirection,
+    payment_sat: u64,
+    miner_fee_sat: u64,
+    taker_inputs: &[UtxoRef],
+    recipient_address: &Address,
+    maker_inputs: &[UtxoRef],
+    maker_output_address: &Address,
+    payee_licash_address: LicashAddress,
+    fee_sat: u64,
+    rng: &mut R,
+) -> Result<BuiltZeroChangePayJoin, ProtoError> {
+    if payment_sat < DUST_LIMIT_SAT {
+        return Err(ProtoError::InvalidRound(format!(
+            "payment_sat ({payment_sat}) is below dust limit ({DUST_LIMIT_SAT})"
+        )));
+    }
+    if taker_inputs.is_empty() {
+        return Err(ProtoError::InvalidRound(
+            "taker must contribute at least one input".into(),
+        ));
+    }
+    if maker_inputs.is_empty() {
+        return Err(ProtoError::InvalidRound(
+            "maker must contribute at least one input".into(),
+        ));
+    }
+
+    let mut seen_outpoints: HashSet<OutPoint> =
+        HashSet::with_capacity(taker_inputs.len().saturating_add(maker_inputs.len()));
+    let mut input_pairs: Vec<(TxIn, TxOut)> =
+        Vec::with_capacity(taker_inputs.len().saturating_add(maker_inputs.len()));
+
+    let mut sum_taker_in: u64 = 0;
+    for utxo in taker_inputs {
+        let outpoint = utxo.to_outpoint()?;
+        if !seen_outpoints.insert(outpoint) {
+            return Err(ProtoError::DuplicateInput(outpoint));
+        }
+        let txout = utxo.to_txout()?;
+        sum_taker_in = sum_taker_in
+            .checked_add(utxo.amount_sat)
+            .ok_or(ProtoError::ArithmeticOverflow("taker input sum"))?;
+        input_pairs.push((
+            TxIn {
+                previous_output: outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+            txout,
+        ));
+    }
+
+    let mut sum_maker_in: u64 = 0;
+    for utxo in maker_inputs {
+        let outpoint = utxo.to_outpoint()?;
+        if !seen_outpoints.insert(outpoint) {
+            return Err(ProtoError::DuplicateInput(outpoint));
+        }
+        let txout = utxo.to_txout()?;
+        sum_maker_in = sum_maker_in
+            .checked_add(utxo.amount_sat)
+            .ok_or(ProtoError::ArithmeticOverflow("maker input sum"))?;
+        input_pairs.push((
+            TxIn {
+                previous_output: outpoint,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            },
+            txout,
+        ));
+    }
+
+    let required_taker_spend = payment_sat
+        .checked_add(miner_fee_sat)
+        .ok_or(ProtoError::ArithmeticOverflow("payment_sat + miner_fee_sat"))?;
+
+    let (delta_sat, maker_output_sat, payout_sat) = match direction {
+        PayJoinDirection::TopUp => {
+            if required_taker_spend <= sum_taker_in {
+                return Err(ProtoError::InvalidRound(format!(
+                    "top_up requires payment_sat + miner_fee_sat ({required_taker_spend}) > sum_taker_in ({sum_taker_in})"
+                )));
+            }
+            let delta_sat = required_taker_spend - sum_taker_in;
+            let min_maker_in = delta_sat
+                .checked_add(DUST_LIMIT_SAT)
+                .ok_or(ProtoError::ArithmeticOverflow("delta_sat + dust limit"))?;
+            if sum_maker_in < min_maker_in {
+                return Err(ProtoError::InsufficientFunds {
+                    available_sat: sum_maker_in,
+                    required_sat: min_maker_in,
+                });
+            }
+            let maker_output_sat = sum_maker_in - delta_sat;
+            let payout_sat = delta_sat
+                .checked_add(fee_sat)
+                .ok_or(ProtoError::ArithmeticOverflow("top_up payout"))?;
+            (delta_sat, maker_output_sat, payout_sat)
+        }
+        PayJoinDirection::ChangeSweep => {
+            if sum_taker_in <= required_taker_spend {
+                return Err(ProtoError::InvalidRound(format!(
+                    "change_sweep requires sum_taker_in ({sum_taker_in}) > payment_sat + miner_fee_sat ({required_taker_spend})"
+                )));
+            }
+            let delta_sat = sum_taker_in - required_taker_spend;
+            if delta_sat <= fee_sat {
+                return Err(ProtoError::InvalidRound(format!(
+                    "change_sweep delta_sat ({delta_sat}) must exceed fee_sat ({fee_sat})"
+                )));
+            }
+            let payout_sat = delta_sat - fee_sat;
+            let maker_output_sat = sum_maker_in
+                .checked_add(delta_sat)
+                .ok_or(ProtoError::ArithmeticOverflow("change_sweep maker output"))?;
+            if maker_output_sat < DUST_LIMIT_SAT {
+                return Err(ProtoError::InvalidRound(format!(
+                    "maker_output_sat ({maker_output_sat}) is below dust limit ({DUST_LIMIT_SAT})"
+                )));
+            }
+            (delta_sat, maker_output_sat, payout_sat)
+        }
+    };
+
+    let payout_msat = Msat::from_sat(payout_sat)
+        .ok_or(ProtoError::ArithmeticOverflow("payjoin payout msat"))?;
+
+    // Strictly two outputs: recipient payment + Maker output (zero change for both parties).
+    let mut outputs = vec![
+        TxOut {
+            value: Amount::from_sat(payment_sat),
+            script_pubkey: recipient_address.script_pubkey(),
+        },
+        TxOut {
+            value: Amount::from_sat(maker_output_sat),
+            script_pubkey: maker_output_address.script_pubkey(),
+        },
+    ];
+
+    input_pairs.shuffle(rng);
+    outputs.shuffle(rng);
+
+    let (tx_inputs, witness_utxos): (Vec<TxIn>, Vec<TxOut>) = input_pairs.into_iter().unzip();
+
+    let unsigned_tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: tx_inputs,
+        output: outputs,
+    };
+
+    let mut psbt = Psbt::from_unsigned_tx(unsigned_tx)
+        .map_err(|err| ProtoError::InvalidPsbt(err.to_string()))?;
+    for (psbt_input, utxo) in psbt.inputs.iter_mut().zip(witness_utxos) {
+        psbt_input.witness_utxo = Some(utxo);
+    }
+
+    let unsigned_tx_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
+    let parsed = LicashTransaction::parse(&unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
+        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
+
+    let txid = psbt.unsigned_tx.compute_txid();
+    let txid_bytes = txid.to_byte_array();
+    if parsed.txid() != txid_bytes {
+        return Err(ProtoError::LicashTx(
+            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
+        ));
+    }
+
+    Ok(BuiltZeroChangePayJoin {
+        direction,
+        psbt,
+        unsigned_tx_bytes,
+        txid,
+        txid_bytes,
+        delta_sat,
+        maker_output_sat,
+        payout_sat,
+        payee: (payee_licash_address, payout_msat),
+    })
+}
+
+/// Verifies an unsigned Change-Sweep PayJoin PSBT from the Maker's perspective before creating
+/// the outgoing LiCash `tx-lock` to the Taker.
+///
+/// Checks that:
+/// 1. `expected_maker_output_sat >= DUST_LIMIT_SAT` and `expected_maker_inputs` is non-empty.
+/// 2. `psbt.inputs.len() == psbt.unsigned_tx.input.len()` and there are no duplicate outpoints.
+/// 3. Every expected Maker input is present with an exact matching `witness_utxo`.
+/// 4. At least one non-Maker (Taker) input is present in `psbt.unsigned_tx.input`.
+/// 5. If `required_taker_outpoint` is `Some(op)`, `op` is present as a non-Maker input (binding
+///    the PoDLE UTXO to the real transaction).
+/// 6. The transaction has strictly 2 outputs: `expected_maker_output_address` receives exact
+///    `expected_maker_output_sat`, and the other output is `>= DUST_LIMIT_SAT`.
+/// 7. Canonical witness-stripped bytes parse cleanly under `licash::chain::Transaction::parse`
+///    and match `compute_txid()`.
+///
+/// Returns `(txid, canonical_stripped_tx_bytes)` on success.
+pub fn verify_sweep_payjoin_psbt(
+    psbt: &Psbt,
+    expected_maker_inputs: &[UtxoRef],
+    expected_maker_output_address: &Address,
+    expected_maker_output_sat: u64,
+    required_taker_outpoint: Option<OutPoint>,
+) -> Result<(Txid, Vec<u8>), ProtoError> {
+    if expected_maker_output_sat < DUST_LIMIT_SAT {
+        return Err(ProtoError::InvalidRound(format!(
+            "expected_maker_output_sat ({expected_maker_output_sat}) is below dust limit ({DUST_LIMIT_SAT})"
+        )));
+    }
+    if expected_maker_inputs.is_empty() {
+        return Err(ProtoError::InvalidRound(
+            "expected_maker_inputs must not be empty".into(),
+        ));
+    }
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "PSBT input metadata count does not match unsigned_tx input count".into(),
+        ));
+    }
+
+    let mut tx_input_index: HashMap<OutPoint, usize> =
+        HashMap::with_capacity(psbt.unsigned_tx.input.len());
+    for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+        if tx_input_index.insert(txin.previous_output, idx).is_some() {
+            return Err(ProtoError::DuplicateInput(txin.previous_output));
+        }
+    }
+
+    let mut maker_outpoints: HashSet<OutPoint> =
+        HashSet::with_capacity(expected_maker_inputs.len());
+    for utxo in expected_maker_inputs {
+        let outpoint = utxo.to_outpoint()?;
+        let expected_txout = utxo.to_txout()?;
+        let Some(&idx) = tx_input_index.get(&outpoint) else {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "missing expected maker input {outpoint}"
+            )));
+        };
+
+        let Some(ref actual_txout) = psbt.inputs[idx].witness_utxo else {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "missing witness_utxo for maker input {outpoint}"
+            )));
+        };
+        if actual_txout != &expected_txout {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "witness_utxo mismatch for maker input {outpoint}"
+            )));
+        }
+        maker_outpoints.insert(outpoint);
+    }
+
+    let has_taker_input = psbt
+        .unsigned_tx
+        .input
+        .iter()
+        .any(|txin| !maker_outpoints.contains(&txin.previous_output));
+    if !has_taker_input {
+        return Err(ProtoError::InvalidPsbt(
+            "sweep payjoin PSBT must include at least one non-maker (taker) input".into(),
+        ));
+    }
+
+    if let Some(required_op) = required_taker_outpoint {
+        if !tx_input_index.contains_key(&required_op) {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "missing required PoDLE taker outpoint {required_op}"
+            )));
+        }
+        if maker_outpoints.contains(&required_op) {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "required PoDLE taker outpoint {required_op} cannot be a maker input"
+            )));
+        }
+    }
+
+    if psbt.unsigned_tx.output.len() != 2 {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "sweep payjoin transaction must have strictly 2 outputs, found {}",
+            psbt.unsigned_tx.output.len()
+        )));
+    }
+
+    let expected_script = expected_maker_output_address.script_pubkey();
+    let expected_amount = Amount::from_sat(expected_maker_output_sat);
+    let maker_out_idx = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == expected_script && o.value == expected_amount)
+        .ok_or_else(|| {
+            ProtoError::InvalidPsbt(format!(
+                "maker output address {} does not receive expected {} sat output",
+                expected_maker_output_address, expected_maker_output_sat
+            ))
+        })?;
+
+    let other_out = &psbt.unsigned_tx.output[1 - maker_out_idx];
+    if other_out.value.to_sat() < DUST_LIMIT_SAT {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "recipient output ({} sat) is below dust limit ({DUST_LIMIT_SAT} sat)",
+            other_out.value.to_sat()
         )));
     }
 
@@ -1285,6 +1692,428 @@ mod tests {
             &lp.equal_address,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn estimate_p2wpkh_tx_vbytes_exact_weights() {
+        // 1-in, 1-out: (42 + 272 + 124) = 438 WU -> ceil(438 / 4) = 110 vB
+        assert_eq!(estimate_p2wpkh_tx_vbytes(1, 1), 110);
+        // 2-in, 2-out: (42 + 544 + 248) = 834 WU -> ceil(834 / 4) = 209 vB
+        assert_eq!(estimate_p2wpkh_tx_vbytes(2, 2), 209);
+        // Saturates safely on extreme counts without panic
+        assert_eq!(estimate_p2wpkh_tx_vbytes(usize::MAX, usize::MAX), u64::MAX.div_ceil(4));
+    }
+
+    #[test]
+    fn payjoin_direction_serde_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&PayJoinDirection::TopUp).unwrap(),
+            "\"top_up\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PayJoinDirection::ChangeSweep).unwrap(),
+            "\"change_sweep\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PayJoinDirection>("\"top_up\"").unwrap(),
+            PayJoinDirection::TopUp
+        );
+        assert_eq!(
+            serde_json::from_str::<PayJoinDirection>("\"change_sweep\"").unwrap(),
+            PayJoinDirection::ChangeSweep
+        );
+    }
+
+    #[test]
+    fn zero_change_payjoin_topup_and_verify_maker_psbt() {
+        let taker_in = test_key(91);
+        let recipient = test_key(92);
+        let maker_in = test_key(93);
+        let maker_out = test_key(94);
+        let maker_licash = licash_addr(94);
+
+        // Taker has 60_000 sat, wants to pay 80_000 + 1_000 miner fee = 81_000 -> deficit delta = 21_000.
+        // Maker has 100_000 sat -> shrinks to 79_000 sat; receives 21_000 + 250 = 21_250 sat in ecash.
+        let taker_inputs = vec![make_utxo(0x91, 0, 60_000, &taker_in.addr)];
+        let maker_inputs = vec![make_utxo(0x93, 0, 100_000, &maker_in.addr)];
+        let payment_sat = 80_000;
+        let miner_fee_sat = 1_000;
+        let fee_sat = 250;
+
+        let mut rng = StdRng::seed_from_u64(2026);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::TopUp,
+            payment_sat,
+            miner_fee_sat,
+            &taker_inputs,
+            &recipient.addr,
+            &maker_inputs,
+            &maker_out.addr,
+            maker_licash,
+            fee_sat,
+            &mut rng,
+        )
+        .unwrap();
+
+        assert_eq!(built.direction, PayJoinDirection::TopUp);
+        assert_eq!(built.delta_sat, 21_000);
+        assert_eq!(built.maker_output_sat, 79_000);
+        assert_eq!(built.payout_sat, 21_250);
+        assert_eq!(built.payee, (maker_licash, Msat::sats(21_250)));
+
+        // Strictly 2 outputs (zero change for both parties) and exact value conservation
+        let outputs = &built.psbt.unsigned_tx.output;
+        assert_eq!(outputs.len(), 2);
+        let total_in: u64 = 60_000 + 100_000;
+        let total_out: u64 = outputs.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(total_in, total_out + miner_fee_sat);
+        assert!(outputs
+            .iter()
+            .any(|o| o.script_pubkey == recipient.addr.script_pubkey() && o.value.to_sat() == payment_sat));
+        assert!(outputs
+            .iter()
+            .any(|o| o.script_pubkey == maker_out.addr.script_pubkey() && o.value.to_sat() == 79_000));
+
+        // LicashTransaction::parse compatibility
+        let parsed = LicashTransaction::parse(&built.unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
+            .expect("licash must accept TopUp stripped bytes");
+        assert_eq!(parsed.txid(), built.txid_bytes);
+        assert_eq!(built.txid_bytes, built.txid.to_byte_array());
+
+        // Existing verify_maker_psbt verifies TopUp PSBTs cleanly when passed maker_output_sat!
+        let (v_txid, v_bytes) = verify_maker_psbt(
+            &built.psbt,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            &maker_inputs,
+            &maker_out.addr,
+        )
+        .unwrap();
+        assert_eq!(v_txid, built.txid);
+        assert_eq!(v_bytes, built.unsigned_tx_bytes);
+
+        // Tampering with maker output amount fails verify_maker_psbt
+        let mut tampered = built.psbt.clone();
+        for o in &mut tampered.unsigned_tx.output {
+            if o.script_pubkey == maker_out.addr.script_pubkey() {
+                o.value = Amount::from_sat(78_999);
+            }
+        }
+        assert!(verify_maker_psbt(
+            &tampered,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            &maker_inputs,
+            &maker_out.addr,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn zero_change_payjoin_change_sweep_and_verifier() {
+        let taker_in = test_key(101);
+        let recipient = test_key(102);
+        let maker_in = test_key(103);
+        let maker_out = test_key(104);
+        let wrong_addr = test_key(105);
+        let taker_licash = licash_addr(101);
+
+        // Taker has 150_000 sat, pays 90_000 + 1_000 miner fee = 91_000 -> excess delta = 59_000.
+        // Maker has 80_000 sat -> grows to 139_000 sat; pays Taker 59_000 - 300 = 58_700 sat in ecash.
+        let taker_utxo = make_utxo(0xa1, 0, 150_000, &taker_in.addr);
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+        let taker_inputs = vec![taker_utxo];
+        let maker_utxo = make_utxo(0xa3, 0, 80_000, &maker_in.addr);
+        let maker_op = maker_utxo.to_outpoint().unwrap();
+        let maker_inputs = vec![maker_utxo];
+        let payment_sat = 90_000;
+        let miner_fee_sat = 1_000;
+        let fee_sat = 300;
+
+        let mut rng = StdRng::seed_from_u64(3030);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            payment_sat,
+            miner_fee_sat,
+            &taker_inputs,
+            &recipient.addr,
+            &maker_inputs,
+            &maker_out.addr,
+            taker_licash,
+            fee_sat,
+            &mut rng,
+        )
+        .unwrap();
+
+        assert_eq!(built.direction, PayJoinDirection::ChangeSweep);
+        assert_eq!(built.delta_sat, 59_000);
+        assert_eq!(built.maker_output_sat, 139_000);
+        assert_eq!(built.payout_sat, 58_700);
+        assert_eq!(built.payee, (taker_licash, Msat::sats(58_700)));
+
+        // Strictly 2 outputs and exact conservation
+        let outputs = &built.psbt.unsigned_tx.output;
+        assert_eq!(outputs.len(), 2);
+        let total_in: u64 = 150_000 + 80_000;
+        let total_out: u64 = outputs.iter().map(|o| o.value.to_sat()).sum();
+        assert_eq!(total_in, total_out + miner_fee_sat);
+
+        // LicashTransaction::parse compatibility
+        let parsed = LicashTransaction::parse(&built.unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
+            .expect("licash must accept ChangeSweep stripped bytes");
+        assert_eq!(parsed.txid(), built.txid_bytes);
+
+        // Happy path verification with and without PoDLE outpoint binding
+        let (v_txid, v_bytes) = verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .unwrap();
+        assert_eq!(v_txid, built.txid);
+        assert_eq!(v_bytes, built.unsigned_tx_bytes);
+
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            None,
+        )
+        .is_ok());
+
+        // Reject wrong maker output amount
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat + 1,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Reject wrong maker output address
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &wrong_addr.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Reject wrong output count (3 outputs)
+        let mut three_outs = built.psbt.clone();
+        three_outs.unsigned_tx.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: wrong_addr.addr.script_pubkey(),
+        });
+        assert!(verify_sweep_payjoin_psbt(
+            &three_outs,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Reject dust recipient output
+        let mut dust_recipient = built.psbt.clone();
+        for o in &mut dust_recipient.unsigned_tx.output {
+            if o.script_pubkey == recipient.addr.script_pubkey() {
+                o.value = Amount::from_sat(DUST_LIMIT_SAT - 1);
+            }
+        }
+        assert!(verify_sweep_payjoin_psbt(
+            &dust_recipient,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Reject missing PoDLE outpoint
+        let missing_podle_op = OutPoint {
+            txid: Txid::from_byte_array([0xee; 32]),
+            vout: 0,
+        };
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(missing_podle_op),
+        )
+        .is_err());
+
+        // Reject PoDLE outpoint pointing to Maker's own input
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(maker_op),
+        )
+        .is_err());
+
+        // Reject missing maker input
+        let other_maker_utxo = make_utxo(0xa9, 0, 80_000, &maker_in.addr);
+        assert!(verify_sweep_payjoin_psbt(
+            &built.psbt,
+            &[other_maker_utxo],
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Reject PSBT with no taker input (only maker inputs)
+        let mut maker_only = built.psbt.clone();
+        let taker_idx = maker_only
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        maker_only.unsigned_tx.input.remove(taker_idx);
+        maker_only.inputs.remove(taker_idx);
+        assert!(verify_sweep_payjoin_psbt(
+            &maker_only,
+            &maker_inputs,
+            &maker_out.addr,
+            built.maker_output_sat,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn zero_change_payjoin_validation_rejects_invalid_inputs_and_balances() {
+        let taker_in = test_key(111);
+        let recipient = test_key(112);
+        let maker_in = test_key(113);
+        let maker_out = test_key(114);
+        let payee = licash_addr(114);
+
+        let taker_utxo = make_utxo(0xb1, 0, 100_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xb3, 0, 50_000, &maker_in.addr);
+
+        // Dust payment rejected
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            DUST_LIMIT_SAT - 1,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+
+        // Empty taker or maker inputs rejected
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            50_000,
+            1_000,
+            &[],
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            50_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            &[],
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+
+        // Duplicate outpoint across taker & maker rejected
+        assert!(matches!(
+            build_zero_change_payjoin(
+                PayJoinDirection::ChangeSweep,
+                50_000,
+                1_000,
+                std::slice::from_ref(&taker_utxo),
+                &recipient.addr,
+                std::slice::from_ref(&taker_utxo),
+                &maker_out.addr,
+                payee,
+                100,
+            ),
+            Err(ProtoError::DuplicateInput(_))
+        ));
+
+        // TopUp rejected when taker has no deficit (sum_taker_in >= payment + miner_fee)
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::TopUp,
+            99_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+
+        // TopUp rejected when maker output would fall below dust (delta = 49_500, maker has 50_000 -> 500 < 546)
+        assert!(matches!(
+            build_zero_change_payjoin(
+                PayJoinDirection::TopUp,
+                148_500,
+                1_000,
+                std::slice::from_ref(&taker_utxo),
+                &recipient.addr,
+                std::slice::from_ref(&maker_utxo),
+                &maker_out.addr,
+                payee,
+                100,
+            ),
+            Err(ProtoError::InsufficientFunds { .. })
+        ));
+
+        // ChangeSweep rejected when taker has no excess (sum_taker_in <= payment + miner_fee)
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            99_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+
+        // ChangeSweep rejected when delta <= fee_sat (payout would be 0)
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            98_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            1_000,
+        )
+        .is_err());
     }
 }
 
