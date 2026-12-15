@@ -60,12 +60,14 @@ What works today:
   direction selection and self-rebalancing makers), changeless multi-maker
   CoinJoin, and P2WPKH finalization (`zerochange-proto`)
 - Dynamic feerate estimation (`ChainSource::estimate_feerate_sat_per_vb` via
-  Bitcoin Core `estimatesmartfee` / `getmempoolinfo` fallback and configurable
-  `SimChain` feerate) with exact SegWit P2WPKH vbyte sizing
+  Bitcoin Core `estimatesmartfee` / `getmempoolinfo`, Esplora `/fee-estimates`,
+  and configurable `SimChain` feerate) with exact script-aware SegWit vbyte sizing
 - PoDLE (secp256k1 DLEQ) anti-snooping proofs with SQLite replay persistence
 - Split `ChainSource` + `BitcoinWallet` traits (`zerochange-btc`) with Bitcoin
-  Core JSON-RPC, local BDK P2WPKH descriptor wallet (`BdkWallet`, enabling full
-  Taker PoDLE proofs without `--no-podle`), and in-memory `SimChain` simulator
+  Core JSON-RPC, Esplora REST (`EsploraBackend`, with SOCKS5/Tor proxy support
+  and fast BDK Esplora sync so no local `bitcoind` is required), local BDK P2WPKH
+  descriptor wallet (`BdkWallet`, enabling full Taker PoDLE proofs without
+  `--no-podle`), and in-memory `SimChain` simulator
 - Unified `MakerTransport` / `RoundSession` across Nostr orderbook (`kind 38340`)
   + NIP-17 (NIP-44 + NIP-59 gift-wrapped) P2P sessions and direct HTTP (including
   `/v1/sweep/lock` and `/v1/sweep/finalize`), with ephemeral per-round taker keys
@@ -94,9 +96,8 @@ What works today:
   PoDLE replay, TTL expiry, and restart persistence
 
 What is not built yet:
-- Esplora / Electrum `ChainSource` implementation (currently BDK syncs via
-  Bitcoin Core JSON-RPC)
-- Multi-UTXO Maker coin selection and RBF/CPFP fee-bumping of stuck transactions
+- Multi-UTXO Maker coin selection and post-lock fee-ladder / CPFP fee-bumping for
+  stuck conflict transactions
 
 ## Workspace
 
@@ -104,8 +105,9 @@ What is not built yet:
   arbitrary-amount PayJoin PSBT builder/verifier, canonical witness-stripped tx
   serialization
 - `zerochange-btc` — `ChainSource` + `BitcoinWallet` + `SplitBackend` traits,
-  Bitcoin Core JSON-RPC client, BDK P2WPKH descriptor wallet (`BdkWallet`), and
-  in-memory P2WPKH regtest simulator (`SimChain`)
+  Bitcoin Core JSON-RPC client, Esplora REST backend (`EsploraBackend`), BDK
+  P2WPKH descriptor wallet (`BdkWallet` with RPC & Esplora sync), and in-memory
+  P2WPKH regtest simulator (`SimChain`)
 - `zerochange-core` — transport-agnostic `MakerService` + SQLite `MakerStore` +
   `HeadroomProvider`, unified `MakerTransport` (HTTP + Nostr NIP-17),
   `TakerClient`, and end-to-end tests
@@ -179,22 +181,39 @@ cargo run --bin zerochange-taker -- coinjoin \
 
 Direct HTTP mode is also supported via `--listen` (maker) and `--makers`
 (taker) for local testing. Pass `--proxy socks5h://127.0.0.1:9050` to route
-Licash hub HTTP, direct HTTP makers, and Nostr relay traffic through Tor.
-Miner and conflict fees are estimated dynamically from `estimatesmartfee` unless
-overridden via `--miner-fee-sat` / `--conflict-fee-sat`.
+Licash hub HTTP, Esplora HTTP, direct HTTP makers, and Nostr relay traffic
+through Tor. Miner and conflict fees are estimated dynamically from
+`estimatesmartfee` or Esplora `/fee-estimates` unless overridden via
+`--miner-fee-sat` / `--conflict-fee-sat`.
 
 Pass `--bdk-descriptor 'wpkh(tprv.../84h/1h/0h/0/*)'` (with optional
 `--bdk-change-descriptor`, `--bdk-db`, and `--bdk-birthday`) on either binary
-to use a local BDK P2WPKH descriptor wallet with full Taker PoDLE support.
+to use a local BDK P2WPKH descriptor wallet with full Taker PoDLE support. To
+run **without a local `bitcoind`**, replace `--rpc-url` with `--esplora-url`
+(paired with `--bdk-descriptor` for signing commands, or keyless for `recover`):
+
+```sh
+cargo run --bin zerochange-taker -- pay \
+  --wallet ./taker.sqlite \
+  --hub https://hub.example \
+  --esplora-url https://mutinynet.com/api \
+  --bdk-descriptor 'wpkh(tprv.../84h/1h/0h/0/*)' \
+  --network mutinynet \
+  --recipient tb1q... \
+  --amount-sat 80000 \
+  --direction auto \
+  --relays wss://relay.example
+```
 
 If a taker process is interrupted mid-round (or has pending incoming
-`ChangeSweep` `tx-lock`s to settle), run:
+`ChangeSweep` `tx-lock`s to settle), run (with either `--rpc-url` or
+`--esplora-url`, no Bitcoin signing keys required):
 
 ```sh
 cargo run --bin zerochange-taker -- recover \
   --wallet ./taker.sqlite \
-  --rpc-url http://licash:licash@127.0.0.1:18443 \
-  --network regtest
+  --esplora-url https://mutinynet.com/api \
+  --network mutinynet
 ```
 
 ## License

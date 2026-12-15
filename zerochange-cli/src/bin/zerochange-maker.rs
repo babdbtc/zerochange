@@ -36,10 +36,14 @@ struct MakerCli {
 
     /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/maker).
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
-    rpc_url: String,
+    rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL (e.g. https://mutinynet.com/api); requires `--bdk-descriptor`.
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    esplora_url: Option<String>,
 
     /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
-    /// BDK wallet instead of Bitcoin Core's wallet RPC (synced via `--rpc-url`).
+    /// BDK wallet instead of Bitcoin Core's wallet RPC (synced via `--rpc-url` or `--esplora-url`).
     #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
     bdk_descriptor: Option<String>,
 
@@ -67,7 +71,7 @@ struct MakerCli {
     #[arg(long)]
     maker_id: Option<String>,
 
-    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP requests.
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub and Esplora HTTP requests.
     #[arg(long)]
     proxy: Option<String>,
 
@@ -209,6 +213,35 @@ impl MakerCli {
     }
 
     fn validate(&self) -> anyhow::Result<Vec<String>> {
+        let has_rpc = self
+            .rpc_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_esplora = self
+            .esplora_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_bdk = self
+            .bdk_descriptor
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        match (has_rpc, has_esplora) {
+            (true, true) => {
+                bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
+            }
+            (false, false) if !self.print_nostr_offer => {
+                bail!("specify either --rpc-url or --esplora-url");
+            }
+            (false, true) if !has_bdk => {
+                bail!("--esplora-url requires --bdk-descriptor for signing and UTXO management");
+            }
+            _ => {}
+        }
+
         if self.min_equal_sat > self.max_equal_sat {
             bail!(
                 "--min-equal-sat ({}) must be <= --max-equal-sat ({})",
@@ -379,7 +412,9 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     let btc = open_bitcoin_backend(
-        &args.rpc_url,
+        args.rpc_url.as_deref(),
+        args.esplora_url.as_deref(),
+        args.proxy.as_deref(),
         btc_network,
         chain_profile,
         &args.wallet,
@@ -950,5 +985,88 @@ mod tests {
         ])
         .unwrap();
         assert!(cli_boundary.validate().is_ok());
+    }
+
+    #[test]
+    fn parse_and_validate_maker_esplora_flags() {
+        let (ext, _) = zerochange_btc::BdkWallet::generate_descriptors(bitcoin::Network::Signet)
+            .unwrap();
+
+        // --esplora-url + --bdk-descriptor parses and validates cleanly.
+        let cli_ok = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--bdk-descriptor",
+            &ext,
+        ])
+        .unwrap();
+        assert!(cli_ok.rpc_url.is_none());
+        assert_eq!(
+            cli_ok.esplora_url.as_deref(),
+            Some("https://mutinynet.com/api")
+        );
+        assert!(cli_ok.validate().is_ok());
+
+        // --esplora-url without --bdk-descriptor fails validation.
+        let cli_no_bdk = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+        ])
+        .unwrap();
+        let err = cli_no_bdk.validate().unwrap_err();
+        assert!(err.to_string().contains("--bdk-descriptor"));
+
+        // Both --rpc-url and --esplora-url fails validation.
+        let cli_both = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--bdk-descriptor",
+            &ext,
+        ])
+        .unwrap();
+        let err = cli_both.validate().unwrap_err();
+        assert!(err.to_string().contains("mutually exclusive"));
+
+        // Neither --rpc-url nor --esplora-url fails validation for normal runs...
+        let cli_neither = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+        ])
+        .unwrap();
+        let err = cli_neither.validate().unwrap_err();
+        assert!(err.to_string().contains("--rpc-url"));
+        assert!(err.to_string().contains("--esplora-url"));
+
+        // ...but --print-nostr-offer does not require a Bitcoin chain source.
+        let cli_print_only = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--print-nostr-offer",
+        ])
+        .unwrap();
+        assert!(cli_print_only.validate().is_ok());
     }
 }

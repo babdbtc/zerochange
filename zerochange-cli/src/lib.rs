@@ -16,7 +16,7 @@ use nostr::prelude::{Keys, PublicKey};
 use tracing_subscriber::EnvFilter;
 use zerochange_btc::{
     BdkWallet, BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, CoreRpcBackend,
-    WalletUtxo,
+    EsploraBackend, WalletUtxo,
 };
 use zerochange_core::{HeadroomContext, HeadroomProvider, StaticCapHeadroom};
 
@@ -115,36 +115,53 @@ pub async fn open_licash_wallet(
     Ok(wallet)
 }
 
-/// Bitcoin backend selected by CLI flags: either Bitcoin Core's built-in wallet RPC or a
-/// local BDK P2WPKH descriptor wallet paired with Bitcoin Core RPC as its [`ChainSource`].
+/// Default BIP-84 address discovery stop-gap when syncing a BDK wallet against Esplora.
+pub const DEFAULT_ESPLORA_STOP_GAP: usize = 20;
+
+/// Bitcoin backend selected by CLI flags: Bitcoin Core's built-in wallet RPC, a local BDK
+/// P2WPKH descriptor wallet synced from Bitcoin Core RPC, or a local BDK P2WPKH descriptor
+/// wallet synced from an Esplora HTTP REST server.
 pub enum CliBitcoinBackend {
     CoreRpc(Arc<CoreRpcBackend>),
-    Bdk {
+    BdkRpc {
         rpc: Arc<CoreRpcBackend>,
         wallet: BdkWallet,
         birthday: Option<u32>,
+    },
+    BdkEsplora {
+        esplora: Arc<EsploraBackend>,
+        wallet: BdkWallet,
     },
 }
 
 impl CliBitcoinBackend {
     /// Returns `true` when backed by a local BDK descriptor wallet (supporting Taker PoDLE).
     pub fn is_bdk(&self) -> bool {
-        matches!(self, Self::Bdk { .. })
+        matches!(self, Self::BdkRpc { .. } | Self::BdkEsplora { .. })
     }
 
-    /// Syncs new blocks from Bitcoin Core RPC when using a BDK descriptor wallet (no-op for Core RPC).
+    /// Syncs new chain state when using a BDK descriptor wallet (no-op for Core RPC wallet).
     pub async fn sync(&self) -> anyhow::Result<()> {
-        if let Self::Bdk {
-            rpc,
-            wallet,
-            birthday,
-        } = self
-        {
-            let height = wallet
-                .sync_from_rpc(rpc, *birthday)
-                .await
-                .context("failed to sync BDK wallet from Bitcoin Core RPC")?;
-            tracing::debug!(bdk_tip_height = height, "synced BDK wallet");
+        match self {
+            Self::CoreRpc(_) => {}
+            Self::BdkRpc {
+                rpc,
+                wallet,
+                birthday,
+            } => {
+                let height = wallet
+                    .sync_from_rpc(rpc, *birthday)
+                    .await
+                    .context("failed to sync BDK wallet from Bitcoin Core RPC")?;
+                tracing::debug!(bdk_tip_height = height, "synced BDK wallet from Bitcoin Core RPC");
+            }
+            Self::BdkEsplora { esplora, wallet } => {
+                let height = wallet
+                    .sync_from_esplora(esplora, DEFAULT_ESPLORA_STOP_GAP)
+                    .await
+                    .context("failed to sync BDK wallet from Esplora")?;
+                tracing::debug!(bdk_tip_height = height, "synced BDK wallet from Esplora");
+            }
         }
         Ok(())
     }
@@ -153,13 +170,15 @@ impl CliBitcoinBackend {
 impl ChainSource for CliBitcoinBackend {
     fn network(&self) -> bitcoin::Network {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.network(),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.network(),
+            Self::BdkEsplora { esplora, .. } => esplora.network(),
         }
     }
 
     fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.tip(),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.tip(),
+            Self::BdkEsplora { esplora, .. } => esplora.tip(),
         }
     }
 
@@ -168,7 +187,8 @@ impl ChainSource for CliBitcoinBackend {
         outpoint: bitcoin::OutPoint,
     ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.get_txout(outpoint),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.get_txout(outpoint),
+            Self::BdkEsplora { esplora, .. } => esplora.get_txout(outpoint),
         }
     }
 
@@ -177,7 +197,8 @@ impl ChainSource for CliBitcoinBackend {
         outpoint: bitcoin::OutPoint,
     ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.get_confirmed_txout(outpoint),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.get_confirmed_txout(outpoint),
+            Self::BdkEsplora { esplora, .. } => esplora.get_confirmed_txout(outpoint),
         }
     }
 
@@ -186,21 +207,24 @@ impl ChainSource for CliBitcoinBackend {
         tx: &bitcoin::Transaction,
     ) -> BoxFuture<'_, Result<bitcoin::Txid, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.broadcast(tx),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.broadcast(tx),
+            Self::BdkEsplora { esplora, .. } => esplora.broadcast(tx),
         }
     }
 
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.checkpoint(height),
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.checkpoint(height),
+            Self::BdkEsplora { esplora, .. } => esplora.checkpoint(height),
         }
     }
 
     fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
         match self {
-            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => {
+            Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => {
                 rpc.estimate_feerate_sat_per_vb(conf_target)
             }
+            Self::BdkEsplora { esplora, .. } => esplora.estimate_feerate_sat_per_vb(conf_target),
         }
     }
 }
@@ -209,14 +233,16 @@ impl BitcoinWallet for CliBitcoinBackend {
     fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.list_unspent(min_conf),
-            Self::Bdk { wallet, .. } => wallet.list_unspent(min_conf),
+            Self::BdkRpc { wallet, .. } | Self::BdkEsplora { wallet, .. } => {
+                wallet.list_unspent(min_conf)
+            }
         }
     }
 
     fn fresh_address(&self) -> BoxFuture<'_, Result<bitcoin::Address, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.fresh_address(),
-            Self::Bdk { wallet, .. } => wallet.fresh_address(),
+            Self::BdkRpc { wallet, .. } | Self::BdkEsplora { wallet, .. } => wallet.fresh_address(),
         }
     }
 
@@ -227,7 +253,9 @@ impl BitcoinWallet for CliBitcoinBackend {
     ) -> BoxFuture<'_, Result<bitcoin::Psbt, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.sign_psbt_inputs(psbt, inputs_to_sign),
-            Self::Bdk { wallet, .. } => wallet.sign_psbt_inputs(psbt, inputs_to_sign),
+            Self::BdkRpc { wallet, .. } | Self::BdkEsplora { wallet, .. } => {
+                wallet.sign_psbt_inputs(psbt, inputs_to_sign)
+            }
         }
     }
 
@@ -237,7 +265,159 @@ impl BitcoinWallet for CliBitcoinBackend {
     ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.secret_key_for_outpoint(outpoint),
-            Self::Bdk { wallet, .. } => wallet.secret_key_for_outpoint(outpoint),
+            Self::BdkRpc { wallet, .. } | Self::BdkEsplora { wallet, .. } => {
+                wallet.secret_key_for_outpoint(outpoint)
+            }
+        }
+    }
+}
+
+/// Read-only Bitcoin [`ChainSource`] selected by CLI flags (`--rpc-url` or `--esplora-url`),
+/// used for keyless crash recovery without loading Bitcoin wallet signing keys.
+#[derive(Clone)]
+pub enum CliChainSource {
+    CoreRpc(Arc<CoreRpcBackend>),
+    Esplora(Arc<EsploraBackend>),
+}
+
+impl ChainSource for CliChainSource {
+    fn network(&self) -> bitcoin::Network {
+        match self {
+            Self::CoreRpc(rpc) => rpc.network(),
+            Self::Esplora(esplora) => esplora.network(),
+        }
+    }
+
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.tip(),
+            Self::Esplora(esplora) => esplora.tip(),
+        }
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.get_txout(outpoint),
+            Self::Esplora(esplora) => esplora.get_txout(outpoint),
+        }
+    }
+
+    fn get_confirmed_txout(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.get_confirmed_txout(outpoint),
+            Self::Esplora(esplora) => esplora.get_confirmed_txout(outpoint),
+        }
+    }
+
+    fn broadcast(
+        &self,
+        tx: &bitcoin::Transaction,
+    ) -> BoxFuture<'_, Result<bitcoin::Txid, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.broadcast(tx),
+            Self::Esplora(esplora) => esplora.broadcast(tx),
+        }
+    }
+
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.checkpoint(height),
+            Self::Esplora(esplora) => esplora.checkpoint(height),
+        }
+    }
+
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.estimate_feerate_sat_per_vb(conf_target),
+            Self::Esplora(esplora) => esplora.estimate_feerate_sat_per_vb(conf_target),
+        }
+    }
+}
+
+/// Keyless [`BitcoinWallet`] placeholder that refuses all wallet/signing operations, used to
+/// pair [`CliChainSource`] with [`zerochange_btc::SplitBackend`] during `zerochange-taker recover`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSigningWallet;
+
+impl BitcoinWallet for NoSigningWallet {
+    fn list_unspent(&self, _min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "wallet keys unavailable during keyless recovery".into(),
+            ))
+        })
+    }
+
+    fn fresh_address(&self) -> BoxFuture<'_, Result<bitcoin::Address, BtcError>> {
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "wallet keys unavailable during keyless recovery".into(),
+            ))
+        })
+    }
+
+    fn sign_psbt_inputs(
+        &self,
+        _psbt: &bitcoin::Psbt,
+        _inputs_to_sign: &[bitcoin::OutPoint],
+    ) -> BoxFuture<'_, Result<bitcoin::Psbt, BtcError>> {
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "recovery must not require signing keys".into(),
+            ))
+        })
+    }
+
+    fn secret_key_for_outpoint(
+        &self,
+        _outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "recovery must not require secret keys".into(),
+            ))
+        })
+    }
+}
+
+/// Opens a keyless [`CliChainSource`] backed by either Bitcoin Core JSON-RPC (`--rpc-url`)
+/// or an Esplora HTTP REST server (`--esplora-url`).
+pub fn open_chain_source(
+    rpc_url: Option<&str>,
+    esplora_url: Option<&str>,
+    proxy: Option<&str>,
+    network: bitcoin::Network,
+    profile: ChainProfile,
+) -> anyhow::Result<Arc<CliChainSource>> {
+    let rpc_url = rpc_url.map(str::trim).filter(|s| !s.is_empty());
+    let esplora_url = esplora_url.map(str::trim).filter(|s| !s.is_empty());
+
+    match (rpc_url, esplora_url) {
+        (Some(_), Some(_)) => {
+            bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
+        }
+        (None, None) => {
+            bail!("specify either --rpc-url or --esplora-url");
+        }
+        (Some(url), None) => {
+            let rpc = Arc::new(
+                CoreRpcBackend::new(url, network, profile)
+                    .context("failed to initialize Bitcoin Core RPC backend")?,
+            );
+            Ok(Arc::new(CliChainSource::CoreRpc(rpc)))
+        }
+        (None, Some(url)) => {
+            let esplora = Arc::new(
+                EsploraBackend::with_proxy(url, network, profile, proxy)
+                    .context("failed to initialize Esplora backend")?,
+            );
+            Ok(Arc::new(CliChainSource::Esplora(esplora)))
         }
     }
 }
@@ -261,11 +441,13 @@ pub fn derive_internal_descriptor(external: &str) -> anyhow::Result<String> {
     );
 }
 
-/// Opens a [`CliBitcoinBackend`] backed either by Bitcoin Core RPC wallet or by a local BDK
-/// descriptor wallet synced from Bitcoin Core RPC.
+/// Opens a [`CliBitcoinBackend`] backed by Bitcoin Core RPC wallet, a local BDK descriptor
+/// wallet synced from Bitcoin Core RPC, or a local BDK descriptor wallet synced from Esplora.
 #[allow(clippy::too_many_arguments)]
 pub fn open_bitcoin_backend(
-    rpc_url: &str,
+    rpc_url: Option<&str>,
+    esplora_url: Option<&str>,
+    proxy: Option<&str>,
     network: bitcoin::Network,
     profile: ChainProfile,
     wallet_path: &Path,
@@ -274,34 +456,73 @@ pub fn open_bitcoin_backend(
     bdk_db: Option<&Path>,
     bdk_birthday: Option<u32>,
 ) -> anyhow::Result<Arc<CliBitcoinBackend>> {
-    let rpc = Arc::new(
-        CoreRpcBackend::new(rpc_url, network, profile)
-            .context("failed to initialize Bitcoin Core RPC backend")?,
-    );
+    let rpc_url = rpc_url.map(str::trim).filter(|s| !s.is_empty());
+    let esplora_url = esplora_url.map(str::trim).filter(|s| !s.is_empty());
 
-    let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
-        if bdk_change_descriptor.is_some() || bdk_db.is_some() || bdk_birthday.is_some() {
-            bail!("--bdk-change-descriptor, --bdk-db, and --bdk-birthday require --bdk-descriptor");
+    match (rpc_url, esplora_url) {
+        (Some(_), Some(_)) => {
+            bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
         }
-        return Ok(Arc::new(CliBitcoinBackend::CoreRpc(rpc)));
-    };
+        (None, None) => {
+            bail!("specify either --rpc-url or --esplora-url");
+        }
+        (None, Some(url)) => {
+            let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
+                bail!("--esplora-url requires --bdk-descriptor for signing and UTXO management");
+            };
+            if let Some(birthday) = bdk_birthday {
+                tracing::debug!(
+                    bdk_birthday = birthday,
+                    "--bdk-birthday is only used for Bitcoin Core RPC block scanning and is ignored with --esplora-url"
+                );
+            }
+            let esplora = Arc::new(
+                EsploraBackend::with_proxy(url, network, profile, proxy)
+                    .context("failed to initialize Esplora backend")?,
+            );
+            let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_string(),
+                None => derive_internal_descriptor(ext_desc)?,
+            };
+            let store_path = bdk_db
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_bdk_store_path(wallet_path));
+            let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
+                .context("failed to initialize BDK P2WPKH descriptor wallet")?;
 
-    let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => explicit.to_string(),
-        None => derive_internal_descriptor(ext_desc)?,
-    };
-    let store_path = bdk_db
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_bdk_store_path(wallet_path));
+            Ok(Arc::new(CliBitcoinBackend::BdkEsplora { esplora, wallet }))
+        }
+        (Some(url), None) => {
+            let rpc = Arc::new(
+                CoreRpcBackend::new(url, network, profile)
+                    .context("failed to initialize Bitcoin Core RPC backend")?,
+            );
 
-    let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
-        .context("failed to initialize BDK P2WPKH descriptor wallet")?;
+            let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
+                if bdk_change_descriptor.is_some() || bdk_db.is_some() || bdk_birthday.is_some() {
+                    bail!("--bdk-change-descriptor, --bdk-db, and --bdk-birthday require --bdk-descriptor");
+                }
+                return Ok(Arc::new(CliBitcoinBackend::CoreRpc(rpc)));
+            };
 
-    Ok(Arc::new(CliBitcoinBackend::Bdk {
-        rpc,
-        wallet,
-        birthday: bdk_birthday,
-    }))
+            let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => explicit.to_string(),
+                None => derive_internal_descriptor(ext_desc)?,
+            };
+            let store_path = bdk_db
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_bdk_store_path(wallet_path));
+
+            let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
+                .context("failed to initialize BDK P2WPKH descriptor wallet")?;
+
+            Ok(Arc::new(CliBitcoinBackend::BdkRpc {
+                rpc,
+                wallet,
+                birthday: bdk_birthday,
+            }))
+        }
+    }
 }
 
 /// Wire a [`ChainSource`]'s checkpoints into `wallet.see_checkpoints(...)` and seed the
@@ -709,7 +930,9 @@ mod tests {
 
         // CoreRpc backend when no BDK descriptor is passed.
         let core_backend = open_bitcoin_backend(
-            "http://127.0.0.1:18443",
+            Some("http://127.0.0.1:18443"),
+            None,
+            None,
             bitcoin::Network::Regtest,
             ChainProfile::Core30DefaultRegtest,
             &wallet_path,
@@ -723,7 +946,9 @@ mod tests {
 
         // Passing --bdk-birthday without --bdk-descriptor fails clearly.
         assert!(open_bitcoin_backend(
-            "http://127.0.0.1:18443",
+            Some("http://127.0.0.1:18443"),
+            None,
+            None,
             bitcoin::Network::Regtest,
             ChainProfile::Core30DefaultRegtest,
             &wallet_path,
@@ -734,9 +959,11 @@ mod tests {
         )
         .is_err());
 
-        // BDK backend opens and infers internal descriptor automatically.
+        // BDK + RPC backend opens and infers internal descriptor automatically.
         let bdk_backend = open_bitcoin_backend(
-            "http://127.0.0.1:18443",
+            Some("http://127.0.0.1:18443"),
+            None,
+            None,
             bitcoin::Network::Regtest,
             ChainProfile::Core30DefaultRegtest,
             &wallet_path,
@@ -747,7 +974,167 @@ mod tests {
         )
         .unwrap();
         assert!(bdk_backend.is_bdk());
+        assert!(matches!(&*bdk_backend, CliBitcoinBackend::BdkRpc { .. }));
         assert!(default_bdk_store_path(&wallet_path).exists());
+
+        // Missing both --rpc-url and --esplora-url fails clearly.
+        let err_neither = match open_bitcoin_backend(
+            None,
+            None,
+            None,
+            bitcoin::Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+            &wallet_path,
+            Some(&ext),
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected missing chain source error"),
+            Err(err) => err,
+        };
+        assert!(err_neither.to_string().contains("--rpc-url"));
+        assert!(err_neither.to_string().contains("--esplora-url"));
+
+        // Passing both --rpc-url and --esplora-url fails clearly.
+        let err_both = match open_bitcoin_backend(
+            Some("http://127.0.0.1:18443"),
+            Some("https://mutinynet.com/api"),
+            None,
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+            &wallet_path,
+            Some(&ext),
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected mutually exclusive chain source error"),
+            Err(err) => err,
+        };
+        assert!(err_both.to_string().contains("mutually exclusive"));
+
+        // --esplora-url without --bdk-descriptor fails clearly.
+        let err_esplora_no_bdk = match open_bitcoin_backend(
+            None,
+            Some("https://mutinynet.com/api"),
+            None,
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+            &wallet_path,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected --bdk-descriptor requirement error"),
+            Err(err) => err,
+        };
+        assert!(err_esplora_no_bdk.to_string().contains("--bdk-descriptor"));
+
+        // --esplora-url + --bdk-descriptor opens BdkEsplora cleanly (and tolerates --bdk-birthday).
+        let esplora_wallet_path = dir.path().join("esplora.sqlite");
+        let (signet_ext, _) = BdkWallet::generate_descriptors(bitcoin::Network::Signet).unwrap();
+        let esplora_backend = open_bitcoin_backend(
+            None,
+            Some("https://mutinynet.com/api"),
+            Some("socks5h://127.0.0.1:9050"),
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+            &esplora_wallet_path,
+            Some(&signet_ext),
+            None,
+            None,
+            Some(500),
+        )
+        .unwrap();
+        assert!(esplora_backend.is_bdk());
+        assert!(matches!(
+            &*esplora_backend,
+            CliBitcoinBackend::BdkEsplora { .. }
+        ));
+        assert_eq!(esplora_backend.network(), bitcoin::Network::Signet);
+        assert!(default_bdk_store_path(&esplora_wallet_path).exists());
+    }
+
+    #[test]
+    fn open_chain_source_selects_rpc_or_esplora_and_validates_exclusivity() {
+        let rpc = open_chain_source(
+            Some("http://127.0.0.1:18443"),
+            None,
+            None,
+            bitcoin::Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+        assert!(matches!(&*rpc, CliChainSource::CoreRpc(_)));
+        assert_eq!(rpc.network(), bitcoin::Network::Regtest);
+
+        let esplora = open_chain_source(
+            None,
+            Some("https://mutinynet.com/api"),
+            Some("socks5h://127.0.0.1:9050"),
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+        )
+        .unwrap();
+        assert!(matches!(&*esplora, CliChainSource::Esplora(_)));
+        assert_eq!(esplora.network(), bitcoin::Network::Signet);
+
+        let err_both = match open_chain_source(
+            Some("http://127.0.0.1:18443"),
+            Some("https://mutinynet.com/api"),
+            None,
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+        ) {
+            Ok(_) => panic!("expected mutually exclusive error"),
+            Err(err) => err,
+        };
+        assert!(err_both.to_string().contains("mutually exclusive"));
+
+        let err_neither = match open_chain_source(
+            None,
+            None,
+            None,
+            bitcoin::Network::Signet,
+            ChainProfile::Mutinynet,
+        ) {
+            Ok(_) => panic!("expected missing chain source error"),
+            Err(err) => err,
+        };
+        assert!(err_neither.to_string().contains("--rpc-url"));
+        assert!(err_neither.to_string().contains("--esplora-url"));
+    }
+
+    #[tokio::test]
+    async fn no_signing_wallet_refuses_all_wallet_and_signing_calls() {
+        let wallet = NoSigningWallet;
+        assert!(matches!(
+            wallet.list_unspent(1).await,
+            Err(BtcError::Signing(_))
+        ));
+        assert!(matches!(
+            wallet.fresh_address().await,
+            Err(BtcError::Signing(_))
+        ));
+        let empty_tx = bitcoin::Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: Vec::new(),
+            output: Vec::new(),
+        };
+        let psbt = bitcoin::Psbt::from_unsigned_tx(empty_tx).unwrap();
+        assert!(matches!(
+            wallet.sign_psbt_inputs(&psbt, &[]).await,
+            Err(BtcError::Signing(_))
+        ));
+        assert!(matches!(
+            wallet
+                .secret_key_for_outpoint(bitcoin::OutPoint::null())
+                .await,
+            Err(BtcError::Signing(_))
+        ));
     }
 
     #[test]

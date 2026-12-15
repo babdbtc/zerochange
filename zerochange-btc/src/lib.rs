@@ -2,6 +2,7 @@
 //! Bitcoin Core RPC client, BDK P2WPKH descriptor wallet, and in-memory regtest simulator.
 
 pub mod bdk;
+pub mod esplora;
 pub mod rpc;
 pub mod sim;
 
@@ -13,6 +14,7 @@ use licash::chain::Checkpoint;
 use serde::{Deserialize, Serialize};
 
 pub use bdk::BdkWallet;
+pub use esplora::EsploraBackend;
 pub use rpc::{BlockHeaderInfo, CoreRpcBackend};
 pub use sim::{finalize_p2wpkh_psbt, SimChain, SimWallet};
 

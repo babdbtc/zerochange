@@ -15,11 +15,11 @@ use licash_api::Settled;
 use licash_wallet::LockState;
 use nostr::prelude::{PublicKey, ToBech32};
 use serde::Serialize;
-use zerochange_btc::ChainSource;
+use zerochange_btc::{ChainSource, SplitBackend};
 use zerochange_cli::{
-    configure_reveal_guard, init_tracing, open_bitcoin_backend, open_licash_wallet,
-    open_licash_wallet_offline, parse_network, parse_public_key, parse_socks5_addr,
-    wire_chain_checkpoints,
+    configure_reveal_guard, init_tracing, open_bitcoin_backend, open_chain_source,
+    open_licash_wallet, open_licash_wallet_offline, parse_network, parse_public_key,
+    parse_socks5_addr, wire_chain_checkpoints, NoSigningWallet,
 };
 use zerochange_core::{
     build_nostr_client, CoinJoinOutcome, HttpTransport, MakerTransport, NostrTransport,
@@ -142,10 +142,14 @@ struct CoinjoinArgs {
 
     /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/taker).
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
-    rpc_url: String,
+    rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL (e.g. https://mutinynet.com/api); requires `--bdk-descriptor`.
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    esplora_url: Option<String>,
 
     /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
-    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url`).
+    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url` or `--esplora-url`).
     #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
     bdk_descriptor: Option<String>,
 
@@ -165,7 +169,7 @@ struct CoinjoinArgs {
     #[arg(long, default_value = "mutinynet")]
     network: String,
 
-    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP requests.
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub and Esplora HTTP requests.
     #[arg(long)]
     proxy: Option<String>,
 
@@ -270,10 +274,14 @@ struct PayArgs {
 
     /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/taker).
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
-    rpc_url: String,
+    rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL (e.g. https://mutinynet.com/api); requires `--bdk-descriptor`.
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    esplora_url: Option<String>,
 
     /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
-    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url`).
+    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url` or `--esplora-url`).
     #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
     bdk_descriptor: Option<String>,
 
@@ -293,7 +301,7 @@ struct PayArgs {
     #[arg(long, default_value = "mutinynet")]
     network: String,
 
-    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP and Nostr requests.
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub, Esplora HTTP, and Nostr requests.
     #[arg(long)]
     proxy: Option<String>,
 
@@ -428,6 +436,30 @@ fn resolve_maker_transport(
     }
 }
 
+fn validate_chain_source_args(
+    rpc_url: Option<&str>,
+    esplora_url: Option<&str>,
+    bdk_descriptor: Option<&str>,
+    require_wallet_for_esplora: bool,
+) -> anyhow::Result<()> {
+    let has_rpc = rpc_url.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_esplora = esplora_url.map(str::trim).is_some_and(|s| !s.is_empty());
+    let has_bdk = bdk_descriptor.map(str::trim).is_some_and(|s| !s.is_empty());
+
+    match (has_rpc, has_esplora) {
+        (true, true) => {
+            bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
+        }
+        (false, false) => {
+            bail!("specify either --rpc-url or --esplora-url");
+        }
+        (false, true) if require_wallet_for_esplora && !has_bdk => {
+            bail!("--esplora-url requires --bdk-descriptor for signing and UTXO management");
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_lock_expiry_and_fees(
     lock_expiry_blocks: u32,
     miner_fee_sat: Option<u64>,
@@ -456,6 +488,12 @@ fn validate_lock_expiry_and_fees(
 
 impl CoinjoinArgs {
     fn validate(&self) -> anyhow::Result<()> {
+        validate_chain_source_args(
+            self.rpc_url.as_deref(),
+            self.esplora_url.as_deref(),
+            self.bdk_descriptor.as_deref(),
+            true,
+        )?;
         validate_lock_expiry_and_fees(
             self.lock_expiry_blocks,
             self.miner_fee_sat,
@@ -482,6 +520,12 @@ impl CoinjoinArgs {
 
 impl PayArgs {
     fn validate(&self) -> anyhow::Result<()> {
+        validate_chain_source_args(
+            self.rpc_url.as_deref(),
+            self.esplora_url.as_deref(),
+            self.bdk_descriptor.as_deref(),
+            true,
+        )?;
         // `TakerClient::run_payjoin` additionally enforces the exact script-aware `>= 1 sat/vB`
         // minimum for explicit `--miner-fee-sat` once inputs and recipient script are known.
         validate_lock_expiry_and_fees(
@@ -514,13 +558,17 @@ struct RecoverArgs {
 
     /// Bitcoin Core JSON-RPC URL used as ChainSource for UTXO status and raw tx broadcast.
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
-    rpc_url: String,
+    rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL used as keyless ChainSource for UTXO status and raw tx broadcast.
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    esplora_url: Option<String>,
 
     /// Bitcoin / LiCash network: regtest, mutinynet, signet, or bitcoin (mainnet).
     #[arg(long, default_value = "mutinynet")]
     network: String,
 
-    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP requests.
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub and Esplora HTTP requests.
     #[arg(long)]
     proxy: Option<String>,
 
@@ -532,6 +580,18 @@ struct RecoverArgs {
     /// Output recovery actions as JSON.
     #[arg(long, default_value_t = false)]
     json: bool,
+}
+
+impl RecoverArgs {
+    fn validate(&self) -> anyhow::Result<()> {
+        // Recovery is strictly keyless: require either --rpc-url or --esplora-url, never a BDK descriptor.
+        validate_chain_source_args(
+            self.rpc_url.as_deref(),
+            self.esplora_url.as_deref(),
+            None,
+            false,
+        )
+    }
 }
 
 #[derive(Debug, Args)]
@@ -966,7 +1026,9 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     }
 
     let btc = open_bitcoin_backend(
-        &args.rpc_url,
+        args.rpc_url.as_deref(),
+        args.esplora_url.as_deref(),
+        args.proxy.as_deref(),
         btc_network,
         chain_profile,
         &args.wallet,
@@ -1181,7 +1243,9 @@ async fn run_pay(args: PayArgs) -> anyhow::Result<()> {
     )?;
 
     let btc = open_bitcoin_backend(
-        &args.rpc_url,
+        args.rpc_url.as_deref(),
+        args.esplora_url.as_deref(),
+        args.proxy.as_deref(),
         btc_network,
         chain_profile,
         &args.wallet,
@@ -1304,6 +1368,7 @@ async fn run_pay(args: PayArgs) -> anyhow::Result<()> {
 
 async fn run_recover(args: RecoverArgs) -> anyhow::Result<()> {
     let (btc_network, chain_profile) = parse_network(&args.network)?;
+    args.validate()?;
     let wallet = match args.hub.as_deref() {
         Some(hub) => open_licash_wallet(&args.wallet, hub, args.proxy.as_deref()).await?,
         None => open_licash_wallet_offline(&args.wallet, args.proxy.as_deref())?,
@@ -1317,17 +1382,15 @@ async fn run_recover(args: RecoverArgs) -> anyhow::Result<()> {
     }
 
     // Recovery only needs a ChainSource (get_txout + broadcast + checkpoints); no wallet keys needed.
-    let btc = open_bitcoin_backend(
-        &args.rpc_url,
+    let chain = open_chain_source(
+        args.rpc_url.as_deref(),
+        args.esplora_url.as_deref(),
+        args.proxy.as_deref(),
         btc_network,
         chain_profile,
-        &args.wallet,
-        None,
-        None,
-        None,
-        None,
     )?;
-    let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
+    let tip = wire_chain_checkpoints(&wallet, Arc::clone(&chain)).await?;
+    let btc = Arc::new(SplitBackend::new((*chain).clone(), NoSigningWallet));
     let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
 
     let taker = TakerClient::open(wallet, btc, Some(&state_db)).with_context(|| {
@@ -1890,7 +1953,9 @@ mod tests {
         match cli.command {
             TakerCommand::Recover(args) => {
                 assert_eq!(args.wallet, PathBuf::from("/tmp/taker.sqlite"));
-                assert_eq!(args.rpc_url, "http://127.0.0.1:18443");
+                assert_eq!(args.rpc_url.as_deref(), Some("http://127.0.0.1:18443"));
+                assert!(args.esplora_url.is_none());
+                assert!(args.validate().is_ok());
                 assert_eq!(args.network, "regtest");
                 assert!(args.hub.is_none());
                 assert!(args.json);
@@ -2231,5 +2296,205 @@ mod tests {
             pay_err.contains("--miner-fee-sat"),
             "unexpected pay miner fee error: {pay_err}"
         );
+    }
+
+    #[test]
+    fn parse_and_validate_taker_esplora_flags() {
+        let (ext, _) = zerochange_btc::BdkWallet::generate_descriptors(bitcoin::Network::Signet)
+            .unwrap();
+
+        // `pay --esplora-url ... --bdk-descriptor ...` parses and validates cleanly.
+        let cli_pay_ok = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--bdk-descriptor",
+            &ext,
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "150000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+        match cli_pay_ok.command {
+            TakerCommand::Pay(args) => {
+                assert!(args.rpc_url.is_none());
+                assert_eq!(
+                    args.esplora_url.as_deref(),
+                    Some("https://mutinynet.com/api")
+                );
+                assert!(args.validate().is_ok());
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // `pay --esplora-url ...` without `--bdk-descriptor` fails validation.
+        let cli_pay_no_bdk = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "pay",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--recipient",
+            "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+            "--amount-sat",
+            "150000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+        match cli_pay_no_bdk.command {
+            TakerCommand::Pay(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("--bdk-descriptor"));
+            }
+            other => panic!("expected Pay subcommand, got {other:?}"),
+        }
+
+        // `coinjoin --rpc-url ... --esplora-url ...` fails validation.
+        let cli_cj_both = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--bdk-descriptor",
+            &ext,
+            "--equal-sat",
+            "250000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+        match cli_cj_both.command {
+            TakerCommand::Coinjoin(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("mutually exclusive"));
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+
+        // `coinjoin --esplora-url ... --bdk-descriptor ...` passes validation,
+        // and `--esplora-url` without `--bdk-descriptor` fails.
+        let cli_cj_ok = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--bdk-descriptor",
+            &ext,
+            "--equal-sat",
+            "250000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+        match cli_cj_ok.command {
+            TakerCommand::Coinjoin(args) => {
+                assert!(args.validate().is_ok());
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+
+        let cli_cj_no_bdk = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "coinjoin",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+            "--equal-sat",
+            "250000",
+            "--makers",
+            "http://127.0.0.1:9101",
+        ])
+        .unwrap();
+        match cli_cj_no_bdk.command {
+            TakerCommand::Coinjoin(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("--bdk-descriptor"));
+            }
+            other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+
+        // `recover --esplora-url https://mutinynet.com/api` parses & validates cleanly WITHOUT --bdk-descriptor.
+        let cli_recover_esplora = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "recover",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+        ])
+        .unwrap();
+        match cli_recover_esplora.command {
+            TakerCommand::Recover(args) => {
+                assert!(args.rpc_url.is_none());
+                assert_eq!(
+                    args.esplora_url.as_deref(),
+                    Some("https://mutinynet.com/api")
+                );
+                assert!(args.validate().is_ok());
+            }
+            other => panic!("expected Recover subcommand, got {other:?}"),
+        }
+
+        // `recover` with both --rpc-url and --esplora-url fails validation.
+        let cli_recover_both = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "recover",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--esplora-url",
+            "https://mutinynet.com/api",
+        ])
+        .unwrap();
+        match cli_recover_both.command {
+            TakerCommand::Recover(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("mutually exclusive"));
+            }
+            other => panic!("expected Recover subcommand, got {other:?}"),
+        }
+
+        // `recover` with neither --rpc-url nor --esplora-url fails validation.
+        let cli_recover_neither = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "recover",
+            "--wallet",
+            "/tmp/taker.sqlite",
+        ])
+        .unwrap();
+        match cli_recover_neither.command {
+            TakerCommand::Recover(args) => {
+                let err = args.validate().unwrap_err();
+                assert!(err.to_string().contains("--rpc-url"));
+                assert!(err.to_string().contains("--esplora-url"));
+            }
+            other => panic!("expected Recover subcommand, got {other:?}"),
+        }
     }
 }

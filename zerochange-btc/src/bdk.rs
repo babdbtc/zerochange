@@ -4,7 +4,7 @@
 //! [`crate::SplitBackend`], enabling full Taker PoDLE anti-snooping proofs (real secp256k1
 //! secret-key derivation) without requiring Bitcoin Core wallet RPC key export.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -14,18 +14,23 @@ use bdk_wallet::bitcoin::psbt::PsbtSighashType;
 use bdk_wallet::bitcoin::secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
 use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bdk_wallet::bitcoin::{
-    Address, Block, CompressedPublicKey, Network, OutPoint, Psbt, PublicKey, ScriptBuf,
+    Address, Block, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, PublicKey, ScriptBuf,
+    Txid,
 };
-use bdk_wallet::chain::{ChainPosition, Merge};
+use bdk_wallet::chain::{BlockId, ChainPosition, ConfirmationBlockTime, Merge, TxUpdate};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::file_store::Store as FileStore;
 use bdk_wallet::keys::DescriptorSecretKey;
 use bdk_wallet::miniscript::Descriptor;
-use bdk_wallet::{ChangeSet, KeychainKind, Wallet};
+use bdk_wallet::{ChangeSet, KeychainKind, Update, Wallet};
 use bitcoin::hashes::Hash as _;
 use rand::RngCore as _;
 
-use crate::{BitcoinWallet, BoxFuture, BtcError, CoreRpcBackend, SimChain, WalletUtxo};
+use crate::esplora::EsploraTxStatus;
+use crate::{
+    BitcoinWallet, BoxFuture, BtcError, ChainSource as _, CoreRpcBackend, EsploraBackend,
+    SimChain, WalletUtxo,
+};
 
 const BDK_STORE_MAGIC: &[u8] = b"zerochange-bdk-v1";
 
@@ -357,6 +362,207 @@ impl BdkWallet {
         Ok(self.local_tip_height())
     }
 
+    /// Syncs this BDK wallet against an [`EsploraBackend`] by scanning both external and
+    /// internal keychains up to `stop_gap` consecutive unused addresses past the last active
+    /// and already-revealed indices, returning the wallet's new local tip height.
+    pub async fn sync_from_esplora(
+        &self,
+        esplora: &EsploraBackend,
+        stop_gap: usize,
+    ) -> Result<u32, BtcError> {
+        let stop_gap = stop_gap.max(1);
+        let tip = esplora.tip().await?;
+
+        let (local_tip, revealed_ext, revealed_int) = {
+            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            (
+                inner.wallet.local_chain().tip(),
+                inner.wallet.derivation_index(KeychainKind::External),
+                inner.wallet.derivation_index(KeychainKind::Internal),
+            )
+        };
+
+        // Detect any reorg on existing checkpoints above genesis before building the update.
+        let mut reorg_blocks: Vec<BlockId> = Vec::new();
+        let mut cursor = Some(local_tip);
+        while let Some(cp) = cursor {
+            let h = cp.height();
+            if h == 0 {
+                break;
+            }
+            if h <= tip.height {
+                let remote_hash = if h == tip.height {
+                    tip.hash
+                } else {
+                    esplora.get_block_hash(h).await?
+                };
+                if remote_hash == cp.hash() {
+                    break;
+                }
+                reorg_blocks.push(BlockId {
+                    height: h,
+                    hash: remote_hash,
+                });
+            }
+            cursor = cp.prev();
+        }
+
+        let mut last_active_indices: BTreeMap<KeychainKind, u32> = BTreeMap::new();
+        let mut discovered: BTreeMap<Txid, EsploraTxStatus> = BTreeMap::new();
+
+        for (keychain, revealed) in [
+            (KeychainKind::External, revealed_ext),
+            (KeychainKind::Internal, revealed_int),
+        ] {
+            let mut index: u32 = 0;
+            let mut consecutive_empty: usize = 0;
+            loop {
+                let addr = {
+                    let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+                    inner.wallet.peek_address(keychain, index).address
+                };
+                let txs = esplora.get_address_txs(&addr).await?;
+                if txs.is_empty() {
+                    consecutive_empty += 1;
+                } else {
+                    consecutive_empty = 0;
+                    last_active_indices.insert(keychain, index);
+                    for tx in txs {
+                        discovered
+                            .entry(tx.txid)
+                            .and_modify(|existing| {
+                                if !existing.confirmed && tx.status.confirmed {
+                                    *existing = tx.status.clone();
+                                }
+                            })
+                            .or_insert(tx.status);
+                    }
+                }
+
+                let past_revealed = revealed.is_none_or(|r| index >= r);
+                if consecutive_empty >= stop_gap && past_revealed {
+                    break;
+                }
+                index = index.checked_add(1).ok_or_else(|| {
+                    BtcError::Other(format!("derivation index overflow on {keychain} keychain"))
+                })?;
+            }
+        }
+
+        let known_txids: HashSet<Txid> = {
+            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            let graph = inner.wallet.tx_graph();
+            discovered
+                .keys()
+                .copied()
+                .filter(|txid| graph.get_tx(*txid).is_some())
+                .collect()
+        };
+
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let mut tx_update = TxUpdate::<ConfirmationBlockTime>::default();
+        let mut confirmed_blocks: BTreeMap<u32, BlockHash> = BTreeMap::new();
+
+        for (txid, status) in &discovered {
+            if !known_txids.contains(txid) {
+                let Some(tx) = esplora.get_tx_hex(txid).await? else {
+                    continue;
+                };
+                tx_update.txs.push(Arc::new(tx));
+            }
+
+            if status.confirmed {
+                let (Some(height), Some(hash)) = (status.block_height, status.block_hash) else {
+                    return Err(BtcError::Other(format!(
+                        "Esplora reported confirmed tx {txid} without block_height/block_hash"
+                    )));
+                };
+                let confirmation_time = status.block_time.unwrap_or(now_unix_secs);
+                tx_update.anchors.insert((
+                    ConfirmationBlockTime {
+                        block_id: BlockId { height, hash },
+                        confirmation_time,
+                    },
+                    *txid,
+                ));
+                if let Some(prev_hash) = confirmed_blocks.insert(height, hash) {
+                    if prev_hash != hash {
+                        return Err(BtcError::Other(format!(
+                            "Esplora returned conflicting block hashes at height {height} during sync"
+                        )));
+                    }
+                }
+            } else {
+                tx_update.seen_ats.insert((*txid, now_unix_secs));
+            }
+        }
+
+        let mut inner = self.inner.lock().expect("BdkWallet lock poisoned");
+        let mut cp = inner.wallet.local_chain().tip();
+        let genesis_hash = inner.wallet.local_chain().genesis_hash();
+
+        reorg_blocks.sort_by_key(|b| b.height);
+        for block_id in reorg_blocks {
+            if block_id.height == 0 {
+                if block_id.hash != genesis_hash {
+                    return Err(BtcError::Other(format!(
+                        "Esplora genesis hash {} does not match wallet genesis {}",
+                        block_id.hash, genesis_hash
+                    )));
+                }
+                continue;
+            }
+            cp = cp.insert(block_id);
+        }
+
+        for (height, hash) in confirmed_blocks {
+            if height == 0 {
+                if hash != genesis_hash {
+                    return Err(BtcError::Other(format!(
+                        "Esplora genesis hash {hash} does not match wallet genesis {genesis_hash}"
+                    )));
+                }
+                continue;
+            }
+            if height == tip.height && hash != tip.hash {
+                return Err(BtcError::Other(
+                    "chain reorganized during Esplora sync; retry".into(),
+                ));
+            }
+            cp = cp.insert(BlockId { height, hash });
+        }
+
+        if tip.height == 0 {
+            if tip.hash != genesis_hash {
+                return Err(BtcError::Other(format!(
+                    "Esplora genesis hash {} does not match wallet genesis {}",
+                    tip.hash, genesis_hash
+                )));
+            }
+        } else {
+            cp = cp.insert(BlockId {
+                height: tip.height,
+                hash: tip.hash,
+            });
+        }
+
+        let update = Update {
+            last_active_indices,
+            tx_update,
+            chain: Some(cp),
+        };
+        inner
+            .wallet
+            .apply_update(update)
+            .map_err(|e| BtcError::Other(format!("failed to apply Esplora wallet update: {e}")))?;
+        inner.persist()?;
+        Ok(inner.wallet.local_chain().tip().height())
+    }
+
     fn key_for_keychain(&self, keychain: KeychainKind) -> &WpkhKeyMaterial {
         match keychain {
             KeychainKind::External => &self.external_key,
@@ -684,5 +890,285 @@ mod tests {
         ok_psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(EcdsaSighashType::All));
         let signed = bdk.sign_psbt_inputs(&ok_psbt, &[op]).await.unwrap();
         assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bdk_wallet_sync_from_esplora_and_split_backend_e2e() {
+        use bitcoin::consensus;
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("esplora_bdk.store");
+
+        let (ext, int) = BdkWallet::generate_descriptors(Network::Regtest).unwrap();
+
+        // Use a helper wallet on SimChain to build realistic funded & spend transactions
+        // paying external index 0 and then spending to internal change index 0.
+        let builder_wallet = BdkWallet::open(Network::Regtest, &ext, &int, None).unwrap();
+        let ext0 = builder_wallet.fresh_address().await.unwrap();
+        let int0 = {
+            let inner = builder_wallet.inner.lock().unwrap();
+            inner.wallet.peek_address(KeychainKind::Internal, 0).address
+        };
+
+        let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let third_party = sim.new_wallet("third_party").new_address();
+
+        // Block 1: fund ext0 with 100_000 sats.
+        let fund_op = sim.fund_address(&ext0, 100_000).unwrap();
+        builder_wallet.sync_from_sim(&sim).unwrap();
+
+        // Build and sign a spend of fund_op -> 60_000 sats change to int0 + 38_500 to third_party.
+        let spend_unsigned = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: fund_op,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![
+                TxOut {
+                    value: Amount::from_sat(60_000),
+                    script_pubkey: int0.script_pubkey(),
+                },
+                TxOut {
+                    value: Amount::from_sat(38_500),
+                    script_pubkey: third_party.script_pubkey(),
+                },
+            ],
+        };
+        let spend_psbt = Psbt::from_unsigned_tx(spend_unsigned).unwrap();
+        let spend_signed = builder_wallet
+            .sign_psbt_inputs(&spend_psbt, &[fund_op])
+            .await
+            .unwrap();
+        let spend_tx = finalize_p2wpkh_psbt(&spend_signed).unwrap();
+        let spend_txid = sim.broadcast(&spend_tx).unwrap();
+        // Block 2 confirms spend_tx; Block 3 gives it 2 confirmations.
+        sim.mine(2);
+
+        let blocks = sim.blocks_from(0);
+        assert_eq!(blocks.len(), 4);
+        let block1_hash = blocks[1].1.block_hash();
+        let block2_hash = blocks[2].1.block_hash();
+        let block3_hash = blocks[3].1.block_hash();
+
+        let fund_tx = blocks[1]
+            .1
+            .txdata
+            .iter()
+            .find(|t| t.compute_txid() == fund_op.txid)
+            .unwrap()
+            .clone();
+        let fund_tx_hex = consensus::encode::serialize_hex(&fund_tx);
+        let spend_tx_hex = consensus::encode::serialize_hex(&spend_tx);
+
+        let fund_tx_json = json!({
+            "txid": fund_op.txid.to_string(),
+            "status": {
+                "confirmed": true,
+                "block_height": 1,
+                "block_hash": block1_hash.to_string(),
+                "block_time": blocks[1].1.header.time as u64
+            }
+        });
+        let spend_tx_json = json!({
+            "txid": spend_txid.to_string(),
+            "status": {
+                "confirmed": true,
+                "block_height": 2,
+                "block_hash": block2_hash.to_string(),
+                "block_time": blocks[2].1.header.time as u64
+            }
+        });
+
+        let ext0_str = ext0.to_string();
+        let int0_str = int0.to_string();
+        let ext0_txs = serde_json::to_string(&vec![spend_tx_json.clone(), fund_tx_json]).unwrap();
+        let int0_txs = serde_json::to_string(&vec![spend_tx_json]).unwrap();
+        let broadcast_seen: Arc<Mutex<Vec<Txid>>> = Arc::new(Mutex::new(Vec::new()));
+        let broadcast_seen_srv = broadcast_seen.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let blocks = blocks.clone();
+                let ext0_str = ext0_str.clone();
+                let int0_str = int0_str.clone();
+                let ext0_txs = ext0_txs.clone();
+                let int0_txs = int0_txs.clone();
+                let fund_tx_hex = fund_tx_hex.clone();
+                let spend_tx_hex = spend_tx_hex.clone();
+                let broadcast_seen_srv = broadcast_seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 262_144];
+                    let mut filled = 0usize;
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        filled += n;
+                        if let Some(pos) = buf[..filled].windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers_str = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = headers_str.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let content_len = headers_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    while filled < header_end + content_len {
+                        let n = stream.read(&mut buf[filled..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        filled += n;
+                    }
+                    let body =
+                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                            .to_string();
+
+                    let (status, ct, resp_body) = match (method, path) {
+                        ("GET", "/blocks/tip/hash") => {
+                            (200, "text/plain", block3_hash.to_string())
+                        }
+                        ("GET", p) if p == format!("/block/{block3_hash}") => (
+                            200,
+                            "application/json",
+                            json!({ "id": block3_hash.to_string(), "height": 3 }).to_string(),
+                        ),
+                        ("GET", p) if p.starts_with("/block-height/") => {
+                            let h: usize = p.trim_start_matches("/block-height/").parse().unwrap();
+                            (200, "text/plain", blocks[h].1.block_hash().to_string())
+                        }
+                        ("GET", p) if p == format!("/address/{ext0_str}/txs") => {
+                            (200, "application/json", ext0_txs)
+                        }
+                        ("GET", p) if p == format!("/address/{int0_str}/txs") => {
+                            (200, "application/json", int0_txs)
+                        }
+                        ("GET", p) if p.starts_with("/address/") && p.ends_with("/txs") => {
+                            (200, "application/json", "[]".to_string())
+                        }
+                        ("GET", p) if p == format!("/tx/{}/hex", fund_op.txid) => {
+                            (200, "text/plain", fund_tx_hex)
+                        }
+                        ("GET", p) if p == format!("/tx/{spend_txid}/hex") => {
+                            (200, "text/plain", spend_tx_hex)
+                        }
+                        ("POST", "/tx") => {
+                            let raw = hex::decode(body.trim()).unwrap();
+                            let tx: Transaction = consensus::deserialize(&raw).unwrap();
+                            let txid = tx.compute_txid();
+                            broadcast_seen_srv.lock().unwrap().push(txid);
+                            (200, "text/plain", txid.to_string())
+                        }
+                        other => panic!("unexpected Esplora request: {other:?}"),
+                    };
+
+                    let status_text = if status == 200 { "OK" } else { "Not Found" };
+                    let http = format!(
+                        "HTTP/1.1 {status} {status_text}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.write_all(resp_body.as_bytes()).await;
+                });
+            }
+        });
+
+        let esplora = EsploraBackend::new(
+            &format!("http://{addr}"),
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+
+        // Open a brand-new persisted wallet with zero prior chain state and sync from Esplora.
+        let fresh_bdk = BdkWallet::open(Network::Regtest, &ext, &int, Some(&db_path)).unwrap();
+        assert_eq!(fresh_bdk.local_tip_height(), 0);
+
+        let synced_height = fresh_bdk.sync_from_esplora(&esplora, 5).await.unwrap();
+        assert_eq!(synced_height, 3);
+        assert_eq!(fresh_bdk.local_tip_height(), 3);
+
+        // Only the unspent internal change output (60_000 sats, 2 confs) should be listed.
+        let utxos = fresh_bdk.list_unspent(1).await.unwrap();
+        assert_eq!(utxos.len(), 1);
+        let change_op = OutPoint::new(spend_txid, 0);
+        assert_eq!(utxos[0].outpoint, change_op);
+        assert_eq!(utxos[0].amount_sat, 60_000);
+        assert_eq!(utxos[0].confirmations, 2);
+        assert_eq!(utxos[0].script_pubkey, int0.script_pubkey());
+
+        // PoDLE secret key export works for the discovered internal change UTXO.
+        let sk_bytes = fresh_bdk
+            .secret_key_for_outpoint(change_op)
+            .await
+            .unwrap()
+            .expect("secret key available for discovered change UTXO");
+        let secp = Secp256k1::new();
+        let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+        let pk = CompressedPublicKey(SecpPublicKey::from_secret_key(&secp, &sk));
+        assert_eq!(
+            ScriptBuf::new_p2wpkh(&pk.wpubkey_hash()),
+            int0.script_pubkey()
+        );
+
+        // Re-syncing an already-synced wallet is idempotent.
+        assert_eq!(fresh_bdk.sync_from_esplora(&esplora, 5).await.unwrap(), 3);
+
+        // Reload from disk and verify SplitBackend::new(esplora, bdk_wallet) signs & broadcasts E2E.
+        drop(fresh_bdk);
+        let reloaded = BdkWallet::open(Network::Regtest, &ext, &int, Some(&db_path)).unwrap();
+        assert_eq!(reloaded.local_tip_height(), 3);
+
+        let split = SplitBackend::new(esplora, reloaded);
+        let next_dest = split.fresh_address().await.unwrap();
+        let final_unsigned = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: change_op,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(59_000),
+                script_pubkey: next_dest.script_pubkey(),
+            }],
+        };
+        let psbt = Psbt::from_unsigned_tx(final_unsigned).unwrap();
+        let signed = split.sign_psbt_inputs(&psbt, &[change_op]).await.unwrap();
+        let final_tx = finalize_p2wpkh_psbt(&signed).unwrap();
+        let broadcasted_txid = split.broadcast(&final_tx).await.unwrap();
+        assert_eq!(broadcasted_txid, final_tx.compute_txid());
+        assert_eq!(
+            broadcast_seen.lock().unwrap().as_slice(),
+            &[broadcasted_txid]
+        );
     }
 }

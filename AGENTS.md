@@ -11,7 +11,7 @@ See [docs/protocol.md](docs/protocol.md) for accounting rules, PoDLE DLEQ proofs
 ## Workspace Layout
 
 - `zerochange-proto` — Wire types (`MakerOffer`, `FillRequest`, `SignRequest`, `AbortRequest`), PoDLE (secp256k1 DLEQ) proofs, changeless CoinJoin & arbitrary-amount PayJoin PSBT builder/verifier, P2WPKH witness finalization, and canonical witness-stripped transaction serialization.
-- `zerochange-btc` — `ChainSource`, `BitcoinWallet`, `BitcoinBackend`, and `SplitBackend` traits; `CoreRpcBackend` (Bitcoin Core JSON-RPC), `BdkWallet` (local P2WPKH descriptor wallet with SQLite persistence and PoDLE key export), and `SimChain`/`SimWallet` (in-memory P2WPKH regtest simulator).
+- `zerochange-btc` — `ChainSource`, `BitcoinWallet`, `BitcoinBackend`, and `SplitBackend` traits; `CoreRpcBackend` (Bitcoin Core JSON-RPC), `EsploraBackend` (Esplora REST with SOCKS5/Tor proxy support), `BdkWallet` (local P2WPKH descriptor wallet with SQLite/file persistence, RPC/Esplora sync, and PoDLE key export), and `SimChain`/`SimWallet` (in-memory P2WPKH regtest simulator).
 - `zerochange-core` — Transport-agnostic `MakerService` + SQLite `MakerStore` + `HeadroomProvider` (`src/maker/`), `TakerClient` + SQLite `TakerStore` crash recovery (`src/taker/`), unified `MakerTransport`/`RoundSession` over HTTP and Nostr NIP-17 (`src/transport/`), and full cryptographic E2E tests (`tests/`).
 - `zerochange-cli` — `zerochange-maker` and `zerochange-taker` binaries plus shared CLI helpers (`src/lib.rs`), including `licash-contracts` unilateral-exit guard / `ContractHeadroom` and BDK wallet wiring.
 
