@@ -4,6 +4,13 @@ Peer-to-peer Bitcoin **Bidirectional Zero-Change PayJoin** and changeless CoinJo
 
 In an ordinary Bitcoin payment or CoinJoin, leftover change outputs leak input-output links (via subset-sum / Common Input Ownership Heuristics) and waste blockspace. `zerochange` moves residual change and maker fees offchain into Licash blind-value ecash notes locked atomically to the Bitcoin transaction via Licash's `tx-lock` primitive—producing strictly **2-output zero-change PayJoin transactions** (indistinguishable from ordinary spends, requiring no merchant PayJoin server) as well as changeless multi-maker CoinJoins.
 
+New to this? The maker/taker market and PoDLE anti-snooping proofs are borrowed
+from JoinMarket; [JoinMarket NG](https://github.com/joinmarket-ng/joinmarket-ng)
+explains that model well (zerochange is not wire-compatible with it). For the
+fundamentals, see Bitcoin Optech on
+[coinjoin](https://bitcoinops.org/en/topics/coinjoin/) and
+[payjoin](https://bitcoinops.org/en/topics/payjoin/).
+
 ## How it works
 
 ### 1. Bidirectional Zero-Change PayJoin (`zerochange-taker pay`)
@@ -55,49 +62,31 @@ anti-snooping proof, wire format, and Nostr `kind 38340` offer schema.
 Early working prototype (regtest / test networks). Do not use with mainnet funds.
 
 What works today:
-- Bidirectional Zero-Change 2-party PayJoin (`ChangeSweep` reverse `tx-lock` +
-  `TopUp` exact-delta `tx-lock`, strictly 2-output zero-change txs with `Auto`
-  direction selection and self-rebalancing makers), changeless multi-maker
-  CoinJoin, and P2WPKH finalization (`zerochange-proto`)
-- Dynamic feerate estimation (`ChainSource::estimate_feerate_sat_per_vb` via
-  Bitcoin Core `estimatesmartfee` / `getmempoolinfo`, Esplora `/fee-estimates`,
-  and configurable `SimChain` feerate) with exact script-aware SegWit vbyte sizing
-- PoDLE (secp256k1 DLEQ) anti-snooping proofs with SQLite replay persistence
-- Split `ChainSource` + `BitcoinWallet` traits (`zerochange-btc`) with Bitcoin
-  Core JSON-RPC, Esplora REST (`EsploraBackend`, with SOCKS5/Tor proxy support
-  and fast BDK Esplora sync so no local `bitcoind` is required), local BDK P2WPKH
-  descriptor wallet (`BdkWallet`, enabling full Taker PoDLE proofs without
-  `--no-podle`), and in-memory `SimChain` simulator
-- Unified `MakerTransport` / `RoundSession` across Nostr orderbook (`kind 38340`)
-  + NIP-17 (NIP-44 + NIP-59 gift-wrapped) P2P sessions and direct HTTP (including
-  `/v1/sweep/lock` and `/v1/sweep/finalize`), with ephemeral per-round taker keys
-  and SOCKS5/Tor proxy support
-- Maker daemon (`zerochange-maker`) serving Nostr NIP-17, HTTP, or both, with
-  SQLite-persisted reservations and outgoing `ChangeSweep` crash recovery
-  (`outgoing_sweeps` pre-signed conflict tx before `lock_tx`, finalized tx before
-  broadcast, automatic flaky-taker conflict refunds), dynamic `max_ecash_spend_sat`
-  advertising (`--max-ecash-spend`, `--sweep-sign-timeout-secs`), allowlisted
-  PSBT input signing, `licash-contracts` graph-20+ unilateral-exit reveal guard +
-  live `ContractHeadroom` (with `--allow-unprotected-dev` override on test
-  networks), and background settlement/recovery polling
-- Taker CLI (`zerochange-taker`) with first-class `pay` (`--direction auto|sweep|topup`)
-  and `coinjoin` subcommands, dynamic feerates, Nostr and HTTP offer discovery,
-  `licash-contracts` reveal guard for incoming `ChangeSweep` `tx-lock`s,
-  SQLite crash-recovery persistence (`zerochange-taker recover` keyless recovery +
-  owed `ChangeSweep` lock settlement), and automatic conflict-tx abort on
-  post-lock failures
-- Full cryptographic integration tests against an in-process `licash-hub`,
-  in-process Nostr `MockRelay`, `BdkWallet`, and P2WPKH simulator (`SimChain`),
-  covering HTTP and Nostr bidirectional Zero-Change PayJoin (`ChangeSweep` from
-  zero ecash, `TopUp`, `Auto` maker self-rebalancing, flaky-taker conflict
-  refunds, Maker SQLite crash recovery), HTTP/Nostr/BDK CoinJoin happy paths,
-  flaky-maker conflict refunds, taker withholding expiry pay, keyless taker crash
-  recovery, unoffered-input rejection, concurrent sign/abort race protection,
-  PoDLE replay, TTL expiry, and restart persistence
+- Zero-change 2-party PayJoin in both directions (change-sweep and top-up,
+  picked automatically) and changeless multi-maker CoinJoin.
+- PoDLE anti-snooping proofs with replay protection, and dynamic fee
+  estimation from Bitcoin Core or Esplora.
+- Bitcoin Core RPC or Esplora as the chain backend, with an optional local BDK
+  descriptor wallet, so no local `bitcoind` is required.
+- Nostr orderbook (`kind 38340`) with NIP-17 private sessions and ephemeral
+  per-round taker keys, or direct HTTP. Both work over Tor.
+- Maker daemon (`zerochange-maker`): serves Nostr, HTTP, or both; persists
+  reservations in SQLite; only signs the inputs it offered; and caps its ecash
+  exposure (`--max-ecash-change`, `--max-ecash-spend`).
+- Taker CLI (`zerochange-taker`): `offers`, `pay`, `coinjoin`, and a keyless
+  `recover` for rounds interrupted mid-way.
+- Crash recovery on both sides: a conflict transaction is pre-signed before any
+  ecash is locked, so a round broken by a crash or a flaky counterparty can
+  still be refunded.
+- `licash-contracts` unilateral-exit guard, on by default
+  (`--allow-unprotected-dev` turns it off on test networks only).
+- End-to-end tests against an in-process Licash hub and Nostr relay, covering
+  happy paths, flaky makers and takers, crash recovery, and replay and
+  sign/abort races.
 
 What is not built yet:
-- Multi-UTXO Maker coin selection and post-lock fee-ladder / CPFP fee-bumping for
-  stuck conflict transactions
+- Multi-UTXO maker coin selection.
+- Fee-bumping (fee ladder / CPFP) for stuck conflict transactions.
 
 ## Workspace
 
