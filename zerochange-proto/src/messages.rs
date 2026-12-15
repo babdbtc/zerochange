@@ -1,5 +1,6 @@
 //! Wire messages, constants, and error types for the ZeroChange protocol.
 
+use std::fmt;
 use std::str::FromStr;
 
 use bitcoin::{Amount, OutPoint, ScriptBuf, TxOut, Txid};
@@ -8,6 +9,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::podle::PodleProof;
+
+/// Maximum Bitcoin consensus script size in bytes (`MAX_SCRIPT_SIZE`).
+const MAX_SCRIPT_PUBKEY_BYTES: usize = 10_000;
+
+/// Expected byte length of a serialized LiCash recipient address.
+const LICASH_ADDRESS_BYTES: usize = 99;
 
 /// Replaceable Nostr event kind for publishing [`MakerOffer`] advertisements.
 pub const NOSTR_OFFER_KIND: u16 = 38340;
@@ -148,7 +155,7 @@ impl UtxoRef {
     /// Parses `txid` and `vout` into a [`bitcoin::OutPoint`].
     pub fn to_outpoint(&self) -> Result<OutPoint, ProtoError> {
         let txid = Txid::from_str(&self.txid).map_err(|err| ProtoError::InvalidTxid {
-            value: self.txid.clone(),
+            value: self.txid.chars().take(64).collect(),
             reason: err.to_string(),
         })?;
         Ok(OutPoint {
@@ -159,6 +166,13 @@ impl UtxoRef {
 
     /// Converts `amount_sat` and `script_pubkey_hex` into a [`bitcoin::TxOut`].
     pub fn to_txout(&self) -> Result<TxOut, ProtoError> {
+        if self.script_pubkey_hex.len() > MAX_SCRIPT_PUBKEY_BYTES * 2 {
+            return Err(ProtoError::InvalidLength {
+                field: "script_pubkey_hex",
+                expected: MAX_SCRIPT_PUBKEY_BYTES,
+                actual: self.script_pubkey_hex.len() / 2,
+            });
+        }
         let script_bytes =
             hex::decode(&self.script_pubkey_hex).map_err(|source| ProtoError::InvalidHex {
                 field: "script_pubkey_hex",
@@ -169,6 +183,33 @@ impl UtxoRef {
             script_pubkey: ScriptBuf::from_bytes(script_bytes),
         })
     }
+}
+
+fn decode_licash_address_hex(
+    hex_str: &str,
+    field: &'static str,
+) -> Result<LicashAddress, ProtoError> {
+    if hex_str.len() > LICASH_ADDRESS_BYTES * 2 {
+        return Err(ProtoError::InvalidLength {
+            field,
+            expected: LICASH_ADDRESS_BYTES,
+            actual: hex_str.len() / 2,
+        });
+    }
+    if hex_str.len() == LICASH_ADDRESS_BYTES * 2 {
+        let mut bytes = [0u8; LICASH_ADDRESS_BYTES];
+        hex::decode_to_slice(hex_str, &mut bytes)
+            .map_err(|source| ProtoError::InvalidHex { field, source })?;
+        return LicashAddress::from_bytes(&bytes)
+            .map_err(|err| ProtoError::InvalidLicashAddress(err.to_string()));
+    }
+    // Short input (<= 198 chars): decode to distinguish invalid hex from wrong length.
+    let bytes = hex::decode(hex_str).map_err(|source| ProtoError::InvalidHex { field, source })?;
+    Err(ProtoError::InvalidLength {
+        field,
+        expected: LICASH_ADDRESS_BYTES,
+        actual: bytes.len(),
+    })
 }
 
 /// Step 1 request sent by a Taker to reserve Maker UTXOs for a round.
@@ -189,7 +230,7 @@ pub struct FillRequest {
 }
 
 /// Step 1 response from a Maker committing its inputs, equal output address, and LiCash payout.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MakerFillResponse {
     pub round_id: String,
     pub inputs: Vec<UtxoRef>,
@@ -204,6 +245,21 @@ pub struct MakerFillResponse {
     pub abort_token: String,
 }
 
+impl fmt::Debug for MakerFillResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MakerFillResponse")
+            .field("round_id", &self.round_id)
+            .field("inputs", &self.inputs)
+            .field("equal_address", &self.equal_address)
+            .field("maker_output_sat", &self.maker_output_sat)
+            .field("licash_address_hex", &self.licash_address_hex)
+            .field("excess_sat", &self.excess_sat)
+            .field("fee_sat", &self.fee_sat)
+            .field("abort_token", &"<redacted>")
+            .finish()
+    }
+}
+
 impl MakerFillResponse {
     /// Returns the total off-chain LiCash `tx-lock` payout (`excess_sat + fee_sat`) in satoshis
     /// for incoming Taker-to-Maker modes ([`RoundMode::CoinJoin`] and TopUp [`RoundMode::PayJoin`]).
@@ -214,15 +270,14 @@ impl MakerFillResponse {
         self.excess_sat.saturating_add(self.fee_sat)
     }
 
+    /// Checked variant of [`Self::total_payout_sat`], returning `None` on `u64` overflow.
+    pub fn checked_total_payout_sat(&self) -> Option<u64> {
+        self.excess_sat.checked_add(self.fee_sat)
+    }
+
     /// Decodes the 99-byte hex-encoded LiCash recipient address.
     pub fn licash_address(&self) -> Result<LicashAddress, ProtoError> {
-        let bytes =
-            hex::decode(&self.licash_address_hex).map_err(|source| ProtoError::InvalidHex {
-                field: "licash_address_hex",
-                source,
-            })?;
-        LicashAddress::from_bytes(&bytes)
-            .map_err(|err| ProtoError::InvalidLicashAddress(err.to_string()))
+        decode_licash_address_hex(&self.licash_address_hex, "licash_address_hex")
     }
 }
 
@@ -244,11 +299,21 @@ pub struct SignResponse {
 }
 
 /// Explicit round cancellation notice asking a Maker to release reserved UTXOs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortRequest {
     pub round_id: String,
     pub abort_token: String,
     pub reason: String,
+}
+
+impl fmt::Debug for AbortRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AbortRequest")
+            .field("round_id", &self.round_id)
+            .field("abort_token", &"<redacted>")
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// Response acknowledging whether reserved UTXOs were released.
@@ -271,14 +336,7 @@ pub struct SweepLockRequest {
 impl SweepLockRequest {
     /// Decodes the 99-byte hex-encoded Taker LiCash recipient address.
     pub fn taker_licash_address(&self) -> Result<LicashAddress, ProtoError> {
-        let bytes = hex::decode(&self.taker_licash_address_hex).map_err(|source| {
-            ProtoError::InvalidHex {
-                field: "taker_licash_address_hex",
-                source,
-            }
-        })?;
-        LicashAddress::from_bytes(&bytes)
-            .map_err(|err| ProtoError::InvalidLicashAddress(err.to_string()))
+        decode_licash_address_hex(&self.taker_licash_address_hex, "taker_licash_address_hex")
     }
 }
 
@@ -371,8 +429,14 @@ mod tests {
 
     #[test]
     fn round_mode_serde_snake_case() {
-        assert_eq!(serde_json::to_string(&RoundMode::CoinJoin).unwrap(), "\"coin_join\"");
-        assert_eq!(serde_json::to_string(&RoundMode::PayJoin).unwrap(), "\"pay_join\"");
+        assert_eq!(
+            serde_json::to_string(&RoundMode::CoinJoin).unwrap(),
+            "\"coin_join\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RoundMode::PayJoin).unwrap(),
+            "\"pay_join\""
+        );
         assert_eq!(
             serde_json::to_string(&RoundMode::ChangeSweep).unwrap(),
             "\"change_sweep\""
@@ -459,7 +523,10 @@ mod tests {
         let req_none_json = serde_json::to_string(&req_none).unwrap();
         assert!(!req_none_json.contains("target_delta_sat"));
         assert!(!req_none_json.contains("podle"));
-        assert_eq!(serde_json::from_str::<FillRequest>(&req_none_json).unwrap(), req_none);
+        assert_eq!(
+            serde_json::from_str::<FillRequest>(&req_none_json).unwrap(),
+            req_none
+        );
 
         let req_sweep = FillRequest {
             round_id: "r2".into(),
@@ -472,7 +539,10 @@ mod tests {
         let req_sweep_json = serde_json::to_string(&req_sweep).unwrap();
         assert!(req_sweep_json.contains("\"change_sweep\""));
         assert!(req_sweep_json.contains("\"target_delta_sat\":42000"));
-        assert_eq!(serde_json::from_str::<FillRequest>(&req_sweep_json).unwrap(), req_sweep);
+        assert_eq!(
+            serde_json::from_str::<FillRequest>(&req_sweep_json).unwrap(),
+            req_sweep
+        );
 
         // MakerFillResponse omits `maker_output_sat` when None and parses legacy JSON without it.
         let fill_none = MakerFillResponse {
@@ -547,10 +617,8 @@ mod tests {
             partial_psbt_base64: "cHNidP8=".into(),
         };
         assert_eq!(
-            serde_json::from_str::<SweepFinalizeRequest>(
-                &serde_json::to_string(&fin_req).unwrap()
-            )
-            .unwrap(),
+            serde_json::from_str::<SweepFinalizeRequest>(&serde_json::to_string(&fin_req).unwrap())
+                .unwrap(),
             fin_req
         );
 
@@ -567,5 +635,51 @@ mod tests {
             fin_resp
         );
     }
-}
 
+    #[test]
+    fn debug_redacts_abort_token_and_hex_decoders_enforce_bounds() {
+        let fill = MakerFillResponse {
+            round_id: "r-redact".into(),
+            inputs: vec![],
+            equal_address: "bcrt1qexample".into(),
+            maker_output_sat: None,
+            licash_address_hex: "00".repeat(99),
+            excess_sat: 1000,
+            fee_sat: 10,
+            abort_token: "super-secret-abort-token".into(),
+        };
+        let fill_dbg = format!("{fill:?}");
+        assert!(!fill_dbg.contains("super-secret-abort-token"));
+        assert!(fill_dbg.contains("<redacted>"));
+
+        let abort = AbortRequest {
+            round_id: "r-redact".into(),
+            abort_token: "another-secret-token".into(),
+            reason: "cancel".into(),
+        };
+        let abort_dbg = format!("{abort:?}");
+        assert!(!abort_dbg.contains("another-secret-token"));
+        assert!(abort_dbg.contains("<redacted>"));
+
+        // Oversized script_pubkey_hex rejected before allocation
+        let bad_utxo = UtxoRef {
+            txid: "11".repeat(32),
+            vout: 0,
+            amount_sat: 1000,
+            script_pubkey_hex: "00".repeat(10_001),
+        };
+        assert!(matches!(
+            bad_utxo.to_txout(),
+            Err(ProtoError::InvalidLength { .. })
+        ));
+
+        // Checked payout overflow returns None
+        let overflow_fill = MakerFillResponse {
+            excess_sat: u64::MAX,
+            fee_sat: 1,
+            ..fill
+        };
+        assert_eq!(overflow_fill.checked_total_payout_sat(), None);
+        assert_eq!(overflow_fill.total_payout_sat(), u64::MAX);
+    }
+}

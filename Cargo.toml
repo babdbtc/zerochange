@@ -18,6 +18,9 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 licash = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
 licash-api = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
@@ -53,3 +56,6 @@ uuid = { version = "1", features = ["v4"] }
 futures-util = "0.3"
 nostr = { version = "0.45.7", default-features = false, features = ["std", "os-rng", "nip44", "nip59"] }
 nostr-sdk = "0.45.6"
+zeroize = { version = "1.9", features = ["derive"] }
+subtle = "2.6"
+tower = { version = "0.5", features = ["limit", "timeout"] }

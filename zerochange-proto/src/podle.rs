@@ -18,6 +18,7 @@ use k256::{AffinePoint, EncodedPoint, FieldBytes, NonZeroScalar, ProjectivePoint
 use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::messages::ProtoError;
 
@@ -77,18 +78,18 @@ impl PodleProof {
         outpoint: OutPoint,
         round_id: &str,
     ) -> Result<Self, ProtoError> {
-        let x = decode_nonzero_scalar(secret_key_bytes, "secret_key")?;
+        let x = decode_nonzero_secret(secret_key_bytes, "secret_key")?;
         let j = alternate_generator();
 
-        let p_point = ProjectivePoint::GENERATOR * x;
-        let p2_point = j * x;
+        let p_point = ProjectivePoint::GENERATOR * x.as_ref();
+        let p2_point = j * x.as_ref();
         let p_bytes = compress_point(&p_point)?;
         let p2_bytes = compress_point(&p2_point)?;
 
         loop {
-            let k = *NonZeroScalar::random(&mut OsRng);
-            let r1_point = ProjectivePoint::GENERATOR * k;
-            let r2_point = j * k;
+            let k = NonZeroScalar::random(&mut OsRng);
+            let r1_point = ProjectivePoint::GENERATOR * k.as_ref();
+            let r2_point = j * k.as_ref();
 
             let Ok(r1_bytes) = compress_point(&r1_point) else {
                 continue;
@@ -104,7 +105,7 @@ impl PodleProof {
                 continue;
             }
 
-            let s = k + e * x;
+            let s = *k.as_ref() + e * x.as_ref();
             let e_bytes: [u8; 32] = e.to_bytes().into();
             let s_bytes: [u8; 32] = s.to_bytes().into();
 
@@ -165,7 +166,7 @@ impl PodleProof {
     /// Parses `(outpoint_txid, outpoint_vout)` into a [`bitcoin::OutPoint`].
     pub fn outpoint(&self) -> Result<OutPoint, ProtoError> {
         let txid = Txid::from_str(&self.outpoint_txid).map_err(|err| ProtoError::InvalidTxid {
-            value: self.outpoint_txid.clone(),
+            value: self.outpoint_txid.chars().take(64).collect(),
             reason: err.to_string(),
         })?;
         Ok(OutPoint {
@@ -217,18 +218,28 @@ fn compress_point(point: &ProjectivePoint) -> Result<[u8; 33], ProtoError> {
     let encoded = point.to_affine().to_encoded_point(true);
     let bytes = encoded.as_bytes();
     bytes.try_into().map_err(|_| {
-        ProtoError::InvalidPodle(format!("expected 33-byte compressed point, got {}", bytes.len()))
+        ProtoError::InvalidPodle(format!(
+            "expected 33-byte compressed point, got {}",
+            bytes.len()
+        ))
     })
 }
 
-fn decode_fixed_hex<const N: usize>(value: &str, field: &'static str) -> Result<[u8; N], ProtoError> {
-    let bytes = hex::decode(value).map_err(|source| ProtoError::InvalidHex { field, source })?;
-    let actual = bytes.len();
-    bytes.try_into().map_err(|_| ProtoError::InvalidLength {
-        field,
-        expected: N,
-        actual,
-    })
+fn decode_fixed_hex<const N: usize>(
+    value: &str,
+    field: &'static str,
+) -> Result<[u8; N], ProtoError> {
+    if value.len() != N * 2 {
+        return Err(ProtoError::InvalidLength {
+            field,
+            expected: N,
+            actual: value.len() / 2,
+        });
+    }
+    let mut out = [0u8; N];
+    hex::decode_to_slice(value, &mut out)
+        .map_err(|source| ProtoError::InvalidHex { field, source })?;
+    Ok(out)
 }
 
 fn decode_compressed_point(
@@ -255,6 +266,18 @@ fn decode_compressed_point(
     Ok((bytes, point))
 }
 
+fn decode_nonzero_secret(
+    bytes: &[u8; 32],
+    field: &'static str,
+) -> Result<NonZeroScalar, ProtoError> {
+    let mut fb = FieldBytes::from(*bytes);
+    let maybe: Option<NonZeroScalar> = NonZeroScalar::from_repr(fb).into();
+    fb.zeroize();
+    maybe.ok_or_else(|| {
+        ProtoError::InvalidPodle(format!("{field} must be a canonical non-zero scalar"))
+    })
+}
+
 fn decode_scalar(bytes: &[u8; 32], field: &'static str) -> Result<Scalar, ProtoError> {
     let maybe: Option<Scalar> = Scalar::from_repr(FieldBytes::from(*bytes)).into();
     maybe.ok_or_else(|| ProtoError::InvalidPodle(format!("{field} is not a canonical scalar")))
@@ -263,7 +286,9 @@ fn decode_scalar(bytes: &[u8; 32], field: &'static str) -> Result<Scalar, ProtoE
 fn decode_nonzero_scalar(bytes: &[u8; 32], field: &'static str) -> Result<Scalar, ProtoError> {
     let scalar = decode_scalar(bytes, field)?;
     if scalar == Scalar::ZERO {
-        return Err(ProtoError::InvalidPodle(format!("{field} must be non-zero")));
+        return Err(ProtoError::InvalidPodle(format!(
+            "{field} must be non-zero"
+        )));
     }
     Ok(scalar)
 }
@@ -375,8 +400,47 @@ mod tests {
         let compressed = CompressedPublicKey::from_slice(&pk_bytes).unwrap();
         let expected_addr = Address::p2wpkh(&compressed, Network::Regtest);
 
-        assert_eq!(proof.p2wpkh_script_pubkey().unwrap(), expected_addr.script_pubkey());
+        assert_eq!(
+            proof.p2wpkh_script_pubkey().unwrap(),
+            expected_addr.script_pubkey()
+        );
         assert_eq!(proof.outpoint().unwrap(), outpoint);
     }
-}
 
+    #[test]
+    fn podle_rejects_uncompressed_identity_noncanonical_and_zero_challenge() {
+        let secret = [0x66u8; 32];
+        let outpoint = sample_outpoint(0xee, 0);
+        let proof = PodleProof::create(&secret, outpoint, "round-neg").unwrap();
+
+        // Uncompressed SEC1 prefix (0x04...) rejected before curve decode
+        let mut uncomp = proof.clone();
+        let mut pk_bytes = hex::decode(&uncomp.pubkey_hex).unwrap();
+        pk_bytes[0] = 0x04;
+        uncomp.pubkey_hex = hex::encode(pk_bytes);
+        assert!(uncomp.verify("round-neg").is_err());
+
+        // Identity / zero point rejected
+        let mut id = proof.clone();
+        id.p2_hex = "00".repeat(33);
+        assert!(id.verify("round-neg").is_err());
+
+        // Oversized hex rejected cleanly without allocating
+        let mut huge = proof.clone();
+        huge.pubkey_hex = "aa".repeat(10_000);
+        assert!(matches!(
+            huge.verify("round-neg"),
+            Err(ProtoError::InvalidLength { .. })
+        ));
+
+        // Zero challenge rejected
+        let mut zero_e = proof.clone();
+        zero_e.challenge_hex = "00".repeat(32);
+        assert!(zero_e.verify("round-neg").is_err());
+
+        // Non-canonical scalar (>= curve order n) rejected
+        let mut non_canon = proof.clone();
+        non_canon.response_hex = "ff".repeat(32);
+        assert!(non_canon.verify("round-neg").is_err());
+    }
+}

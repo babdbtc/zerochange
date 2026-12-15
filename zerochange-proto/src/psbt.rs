@@ -2,6 +2,7 @@
 //! conflict-transaction construction, and canonical `licash`-compatible serialization.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -10,7 +11,8 @@ use bitcoin::consensus::encode::serialize as consensus_serialize;
 use bitcoin::ecdsa::Signature as EcdsaSignature;
 use bitcoin::hashes::Hash;
 use bitcoin::psbt::PsbtSighashType;
-use bitcoin::sighash::EcdsaSighashType;
+use bitcoin::secp256k1::{Message, Secp256k1, VerifyOnly};
+use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::transaction::Version;
 use bitcoin::{
     Address, Amount, CompressedPublicKey, OutPoint, Psbt, Script, ScriptBuf, Sequence, Transaction,
@@ -30,6 +32,20 @@ pub const MAX_MAKERS_PER_ROUND: usize = 63;
 
 /// Maximum serialized byte size passed to [`licash::chain::Transaction::parse`].
 pub const MAX_LICASH_TX_BYTES: usize = 4_000_000;
+
+/// Maximum serialized PSBT size accepted by [`psbt_from_base64`] (1 MiB).
+pub const MAX_PSBT_BYTES: usize = 1_024 * 1_024;
+
+/// Maximum inputs accepted in an untrusted ZeroChange PSBT.
+pub const MAX_PSBT_INPUTS: usize = 512;
+
+/// Maximum outputs accepted in an untrusted ZeroChange PSBT.
+pub const MAX_PSBT_OUTPUTS: usize = 512;
+
+fn secp_verify() -> &'static Secp256k1<VerifyOnly> {
+    static SECP: OnceLock<Secp256k1<VerifyOnly>> = OnceLock::new();
+    SECP.get_or_init(Secp256k1::verification_only)
+}
 
 /// Validated Maker inputs, Bitcoin equal output address, and off-chain LiCash payout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -269,9 +285,12 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
     let available_for_taker = sum_taker_in
         .checked_add(sum_excess)
         .ok_or(ProtoError::ArithmeticOverflow("taker available balance"))?;
-    let required_for_taker = taker_output_sat
-        .checked_add(miner_fee_sat)
-        .ok_or(ProtoError::ArithmeticOverflow("taker_output_sat + miner_fee_sat"))?;
+    let required_for_taker =
+        taker_output_sat
+            .checked_add(miner_fee_sat)
+            .ok_or(ProtoError::ArithmeticOverflow(
+                "taker_output_sat + miner_fee_sat",
+            ))?;
 
     if available_for_taker < required_for_taker {
         return Err(ProtoError::InsufficientFunds {
@@ -315,17 +334,7 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
         psbt_input.witness_utxo = Some(utxo);
     }
 
-    let unsigned_tx_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
-    let parsed = LicashTransaction::parse(&unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
-        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
-
-    let txid = psbt.unsigned_tx.compute_txid();
-    let txid_bytes = txid.to_byte_array();
-    if parsed.txid() != txid_bytes {
-        return Err(ProtoError::LicashTx(
-            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
-        ));
-    }
+    let (txid, txid_bytes, unsigned_tx_bytes) = canonical_stripped_tx_with_txid(&psbt.unsigned_tx)?;
 
     Ok(BuiltCoinJoin {
         psbt,
@@ -342,6 +351,28 @@ fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
     if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
         return Err(ProtoError::InvalidPsbt(
             "PSBT input metadata count does not match unsigned_tx input count".into(),
+        ));
+    }
+    if psbt.outputs.len() != psbt.unsigned_tx.output.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "PSBT output metadata count does not match unsigned_tx output count".into(),
+        ));
+    }
+    if psbt.unsigned_tx.input.len() > MAX_PSBT_INPUTS {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "PSBT input count ({}) exceeds maximum ({MAX_PSBT_INPUTS})",
+            psbt.unsigned_tx.input.len()
+        )));
+    }
+    if psbt.unsigned_tx.output.len() > MAX_PSBT_OUTPUTS {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "PSBT output count ({}) exceeds maximum ({MAX_PSBT_OUTPUTS})",
+            psbt.unsigned_tx.output.len()
+        )));
+    }
+    if !psbt.xpub.is_empty() || !psbt.proprietary.is_empty() || !psbt.unknown.is_empty() {
+        return Err(ProtoError::InvalidPsbt(
+            "unsigned PSBT must not contain global xpub, proprietary, or unknown fields".into(),
         ));
     }
     if psbt.unsigned_tx.version != Version::TWO {
@@ -372,6 +403,7 @@ fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
     }
 
     let required_sighash = PsbtSighashType::from(EcdsaSighashType::All);
+    let mut total_in_sat: u64 = 0;
     for (idx, psbt_in) in psbt.inputs.iter().enumerate() {
         if psbt_in
             .sighash_type
@@ -383,7 +415,11 @@ fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
             )));
         }
         match &psbt_in.witness_utxo {
-            Some(utxo) if utxo.script_pubkey.is_p2wpkh() => {}
+            Some(utxo) if utxo.script_pubkey.is_p2wpkh() => {
+                total_in_sat = total_in_sat
+                    .checked_add(utxo.value.to_sat())
+                    .ok_or(ProtoError::ArithmeticOverflow("PSBT total input value"))?;
+            }
             Some(_) => {
                 return Err(ProtoError::InvalidPsbt(format!(
                     "input {idx} witness_utxo scriptPubKey must be P2WPKH"
@@ -425,8 +461,46 @@ fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
                 "unsigned PSBT input {idx} must not contain witness_script"
             )));
         }
+        if !psbt_in.bip32_derivation.is_empty()
+            || psbt_in.tap_key_sig.is_some()
+            || !psbt_in.tap_script_sigs.is_empty()
+            || !psbt_in.tap_scripts.is_empty()
+            || !psbt_in.tap_key_origins.is_empty()
+            || psbt_in.tap_internal_key.is_some()
+            || psbt_in.tap_merkle_root.is_some()
+            || !psbt_in.proprietary.is_empty()
+            || !psbt_in.unknown.is_empty()
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} contains disallowed derivation, taproot, proprietary, or unknown metadata"
+            )));
+        }
     }
 
+    for (idx, psbt_out) in psbt.outputs.iter().enumerate() {
+        if psbt_out.redeem_script.is_some()
+            || psbt_out.witness_script.is_some()
+            || !psbt_out.bip32_derivation.is_empty()
+            || psbt_out.tap_internal_key.is_some()
+            || psbt_out.tap_tree.is_some()
+            || !psbt_out.tap_key_origins.is_empty()
+            || !psbt_out.proprietary.is_empty()
+            || !psbt_out.unknown.is_empty()
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT output {idx} contains disallowed script, derivation, taproot, proprietary, or unknown metadata"
+            )));
+        }
+    }
+
+    let max_money_sat = Amount::MAX_MONEY.to_sat();
+    if total_in_sat > max_money_sat {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "PSBT total input value ({total_in_sat} sat) exceeds MAX_MONEY ({max_money_sat} sat)"
+        )));
+    }
+
+    let mut total_out_sat: u64 = 0;
     for (idx, out) in psbt.unsigned_tx.output.iter().enumerate() {
         if out.value < out.script_pubkey.minimal_non_dust() {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -435,13 +509,63 @@ fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
                 out.script_pubkey.minimal_non_dust().to_sat()
             )));
         }
+        total_out_sat = total_out_sat
+            .checked_add(out.value.to_sat())
+            .ok_or(ProtoError::ArithmeticOverflow("PSBT total output value"))?;
+    }
+    if total_out_sat > max_money_sat {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "PSBT total output value ({total_out_sat} sat) exceeds MAX_MONEY ({max_money_sat} sat)"
+        )));
+    }
+    if total_out_sat > total_in_sat {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "PSBT outputs ({total_out_sat} sat) exceed inputs ({total_in_sat} sat)"
+        )));
     }
 
     Ok(())
 }
 
+fn verify_low_s_p2wpkh_ecdsa(
+    input_idx: usize,
+    sighash_cache: &mut SighashCache<&Transaction>,
+    utxo: &TxOut,
+    parsed_sig: &EcdsaSignature,
+    compressed_pk: &CompressedPublicKey,
+) -> Result<(), ProtoError> {
+    let mut normalized = parsed_sig.signature;
+    normalized.normalize_s();
+    if normalized != parsed_sig.signature {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} ECDSA signature is non-standard high-S"
+        )));
+    }
+    let sighash = sighash_cache
+        .p2wpkh_signature_hash(
+            input_idx,
+            &utxo.script_pubkey,
+            utxo.value,
+            EcdsaSighashType::All,
+        )
+        .map_err(|err| {
+            ProtoError::InvalidPsbt(format!(
+                "input {input_idx} failed to compute P2WPKH sighash: {err}"
+            ))
+        })?;
+    let msg = Message::from(sighash);
+    secp_verify()
+        .verify_ecdsa(&msg, &parsed_sig.signature, &compressed_pk.0)
+        .map_err(|err| {
+            ProtoError::InvalidPsbt(format!(
+                "input {input_idx} ECDSA signature cryptographic verification failed: {err}"
+            ))
+        })
+}
+
 fn validate_p2wpkh_witness(
     input_idx: usize,
+    sighash_cache: &mut SighashCache<&Transaction>,
     witness: &Witness,
     witness_utxo: Option<&TxOut>,
 ) -> Result<(), ProtoError> {
@@ -498,11 +622,48 @@ fn validate_p2wpkh_witness(
         )));
     }
 
+    verify_low_s_p2wpkh_ecdsa(input_idx, sighash_cache, utxo, &parsed_sig, &compressed_pk)
+}
+
+fn verify_finalized_p2wpkh_tx_with_utxos(
+    tx: &Transaction,
+    expected_txid: Txid,
+    witness_utxos: &[Option<&TxOut>],
+) -> Result<(), ProtoError> {
+    if tx.compute_txid() != expected_txid {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "finalized transaction txid {} does not match expected PSBT txid {}",
+            tx.compute_txid(),
+            expected_txid
+        )));
+    }
+    if tx.input.len() != witness_utxos.len() {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "finalized transaction input count ({}) does not match expected PSBT input count ({})",
+            tx.input.len(),
+            witness_utxos.len()
+        )));
+    }
+
+    let mut sighash_cache = SighashCache::new(tx);
+    for (idx, (txin, utxo)) in tx.input.iter().zip(witness_utxos.iter()).enumerate() {
+        if !txin.script_sig.is_empty() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "finalized transaction input {idx} has non-empty script_sig"
+            )));
+        }
+        if txin.witness.is_empty() {
+            return Err(ProtoError::MissingSignature { input_index: idx });
+        }
+        validate_p2wpkh_witness(idx, &mut sighash_cache, &txin.witness, *utxo)?;
+    }
+
     Ok(())
 }
 
 /// Verifies that a finalized P2WPKH [`Transaction`] matches `expected_psbt`'s unsigned txid
-/// and carries valid 2-item `SIGHASH_ALL` P2WPKH witnesses with empty `script_sig`s on every input.
+/// and carries cryptographically valid low-S `SIGHASH_ALL` 2-item P2WPKH witnesses with empty
+/// `script_sig`s on every input.
 pub fn verify_finalized_p2wpkh_tx(
     tx: &Transaction,
     expected_psbt: &Psbt,
@@ -512,79 +673,23 @@ pub fn verify_finalized_p2wpkh_tx(
             "expected PSBT input metadata count does not match unsigned_tx input count".into(),
         ));
     }
-    if tx.compute_txid() != expected_psbt.unsigned_tx.compute_txid() {
-        return Err(ProtoError::InvalidPsbt(format!(
-            "finalized transaction txid {} does not match expected PSBT txid {}",
-            tx.compute_txid(),
-            expected_psbt.unsigned_tx.compute_txid()
-        )));
-    }
-    if tx.input.len() != expected_psbt.inputs.len() {
-        return Err(ProtoError::InvalidPsbt(format!(
-            "finalized transaction input count ({}) does not match expected PSBT input count ({})",
-            tx.input.len(),
-            expected_psbt.inputs.len()
-        )));
-    }
-
-    for (idx, (txin, psbt_in)) in tx.input.iter().zip(expected_psbt.inputs.iter()).enumerate() {
-        if !txin.script_sig.is_empty() {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "finalized transaction input {idx} has non-empty script_sig"
-            )));
-        }
-        if txin.witness.is_empty() {
-            return Err(ProtoError::MissingSignature { input_index: idx });
-        }
-        validate_p2wpkh_witness(idx, &txin.witness, psbt_in.witness_utxo.as_ref())?;
-    }
-
-    Ok(())
+    let witness_utxos: Vec<Option<&TxOut>> = expected_psbt
+        .inputs
+        .iter()
+        .map(|i| i.witness_utxo.as_ref())
+        .collect();
+    verify_finalized_p2wpkh_tx_with_utxos(
+        tx,
+        expected_psbt.unsigned_tx.compute_txid(),
+        &witness_utxos,
+    )
 }
 
-/// Verifies an unsigned CoinJoin (or PayJoin) PSBT from a Maker's perspective before signing,
-/// enforcing structural/standardness invariants and optional round policy constraints.
-///
-/// Checks that:
-/// 1. Unsigned PSBT invariants hold (v2, locktime 0, no BIP-68 relative locktimes, empty
-///    `script_sig`, `SIGHASH_ALL`-only sighash types, clean unsigned PSBT input metadata,
-///    P2WPKH `witness_utxo` on every input, and non-dust outputs).
-/// 2. Every expected Maker input is present (with no duplicate outpoints) with exact `witness_utxo`,
-///    and at least one non-Maker (Taker) input is present.
-/// 3. If `required_taker_outpoint` is `Some(op)`, `op` is present and is not a Maker input.
-/// 4. If `exact_output_count` is `Some(n)`, `psbt.unsigned_tx.output.len() == n`.
-/// 5. The Maker's `expected_maker_equal_address` receives an output of exact value `equal_sat`,
-///    and the transaction contains at least `expected_min_equal_outputs` (floored at 2 for
-///    [`RoundMode::CoinJoin`] and 1 for [`RoundMode::PayJoin`]/[`RoundMode::ChangeSweep`])
-///    equal outputs and at least 2 outputs total.
-/// 6. Canonical witness-stripped bytes parse cleanly via `licash::chain::Transaction::parse`
-///    with a matching `txid`.
-///
-/// Returns `(txid, canonical_stripped_tx_bytes)` on success.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_maker_psbt_with_policy(
+fn verify_maker_inputs_and_podle(
     psbt: &Psbt,
-    mode: RoundMode,
-    equal_sat: u64,
     expected_maker_inputs: &[UtxoRef],
-    expected_maker_equal_address: &Address,
-    expected_min_equal_outputs: usize,
     required_taker_outpoint: Option<OutPoint>,
-    exact_output_count: Option<usize>,
-) -> Result<(Txid, Vec<u8>), ProtoError> {
-    if equal_sat < DUST_LIMIT_SAT {
-        return Err(ProtoError::InvalidRound(format!(
-            "equal_sat ({equal_sat}) is below dust limit ({DUST_LIMIT_SAT})"
-        )));
-    }
-    if expected_maker_inputs.is_empty() {
-        return Err(ProtoError::InvalidRound(
-            "expected_maker_inputs must not be empty".into(),
-        ));
-    }
-
-    validate_unsigned_psbt_invariants(psbt)?;
-
+) -> Result<(), ProtoError> {
     // Index all transaction inputs and reject duplicates.
     let mut tx_input_index: HashMap<OutPoint, usize> =
         HashMap::with_capacity(psbt.unsigned_tx.input.len());
@@ -640,6 +745,53 @@ pub fn verify_maker_psbt_with_policy(
         }
     }
 
+    Ok(())
+}
+
+/// Verifies an unsigned CoinJoin (or PayJoin) PSBT from a Maker's perspective before signing,
+/// enforcing structural/standardness invariants and optional round policy constraints.
+///
+/// Checks that:
+/// 1. Unsigned PSBT invariants hold (v2, locktime 0, no BIP-68 relative locktimes, empty
+///    `script_sig`, `SIGHASH_ALL`-only sighash types, clean unsigned PSBT input metadata,
+///    P2WPKH `witness_utxo` on every input, and non-dust outputs).
+/// 2. Every expected Maker input is present (with no duplicate outpoints) with exact `witness_utxo`,
+///    and at least one non-Maker (Taker) input is present.
+/// 3. If `required_taker_outpoint` is `Some(op)`, `op` is present and is not a Maker input.
+/// 4. If `exact_output_count` is `Some(n)`, `psbt.unsigned_tx.output.len() == n`.
+/// 5. The Maker's `expected_maker_equal_address` receives an output of exact value `equal_sat`,
+///    and the transaction contains at least `expected_min_equal_outputs` (floored at 2 for
+///    [`RoundMode::CoinJoin`] and 1 for [`RoundMode::PayJoin`]/[`RoundMode::ChangeSweep`])
+///    equal outputs and at least 2 outputs total.
+/// 6. Canonical witness-stripped bytes parse cleanly via `licash::chain::Transaction::parse`
+///    with a matching `txid`.
+///
+/// Returns `(txid, canonical_stripped_tx_bytes)` on success.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_maker_psbt_with_policy(
+    psbt: &Psbt,
+    mode: RoundMode,
+    equal_sat: u64,
+    expected_maker_inputs: &[UtxoRef],
+    expected_maker_equal_address: &Address,
+    expected_min_equal_outputs: usize,
+    required_taker_outpoint: Option<OutPoint>,
+    exact_output_count: Option<usize>,
+) -> Result<(Txid, Vec<u8>), ProtoError> {
+    if equal_sat < DUST_LIMIT_SAT {
+        return Err(ProtoError::InvalidRound(format!(
+            "equal_sat ({equal_sat}) is below dust limit ({DUST_LIMIT_SAT})"
+        )));
+    }
+    if expected_maker_inputs.is_empty() {
+        return Err(ProtoError::InvalidRound(
+            "expected_maker_inputs must not be empty".into(),
+        ));
+    }
+
+    validate_unsigned_psbt_invariants(psbt)?;
+    verify_maker_inputs_and_podle(psbt, expected_maker_inputs, required_taker_outpoint)?;
+
     if let Some(exact_count) = exact_output_count {
         if psbt.unsigned_tx.output.len() != exact_count {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -689,17 +841,7 @@ pub fn verify_maker_psbt_with_policy(
         )));
     }
 
-    let stripped_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
-    let parsed = LicashTransaction::parse(&stripped_bytes, MAX_LICASH_TX_BYTES)
-        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
-
-    let txid = psbt.unsigned_tx.compute_txid();
-    if parsed.txid() != txid.to_byte_array() {
-        return Err(ProtoError::LicashTx(
-            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
-        ));
-    }
-
+    let (txid, _, stripped_bytes) = canonical_stripped_tx_with_txid(&psbt.unsigned_tx)?;
     Ok((txid, stripped_bytes))
 }
 
@@ -760,10 +902,7 @@ pub fn estimate_p2wpkh_tx_vbytes(num_inputs: usize, num_outputs: usize) -> u64 {
 
 /// Estimates the virtual size in vbytes of a SegWit v0 transaction with `num_inputs` P2WPKH
 /// inputs and exact output scriptPubKey sizes, using exact CompactSize varint lengths.
-pub fn estimate_p2wpkh_tx_vbytes_for_outputs(
-    num_inputs: usize,
-    output_scripts: &[&Script],
-) -> u64 {
+pub fn estimate_p2wpkh_tx_vbytes_for_outputs(num_inputs: usize, output_scripts: &[&Script]) -> u64 {
     let header_wu = 4u64
         .saturating_mul(
             4u64.saturating_add(compact_size_len(num_inputs))
@@ -949,9 +1088,12 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
         ));
     }
 
-    let required_taker_spend = payment_sat
-        .checked_add(miner_fee_sat)
-        .ok_or(ProtoError::ArithmeticOverflow("payment_sat + miner_fee_sat"))?;
+    let required_taker_spend =
+        payment_sat
+            .checked_add(miner_fee_sat)
+            .ok_or(ProtoError::ArithmeticOverflow(
+                "payment_sat + miner_fee_sat",
+            ))?;
 
     let (delta_sat, maker_output_sat, payout_sat) = match direction {
         PayJoinDirection::TopUp => {
@@ -1001,8 +1143,8 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
         }
     };
 
-    let payout_msat = Msat::from_sat(payout_sat)
-        .ok_or(ProtoError::ArithmeticOverflow("payjoin payout msat"))?;
+    let payout_msat =
+        Msat::from_sat(payout_sat).ok_or(ProtoError::ArithmeticOverflow("payjoin payout msat"))?;
 
     // Strictly two outputs: recipient payment + Maker output (zero change for both parties).
     let recipient_spk = recipient_address.script_pubkey();
@@ -1050,17 +1192,7 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
         psbt_input.witness_utxo = Some(utxo);
     }
 
-    let unsigned_tx_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
-    let parsed = LicashTransaction::parse(&unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
-        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
-
-    let txid = psbt.unsigned_tx.compute_txid();
-    let txid_bytes = txid.to_byte_array();
-    if parsed.txid() != txid_bytes {
-        return Err(ProtoError::LicashTx(
-            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
-        ));
-    }
+    let (txid, txid_bytes, unsigned_tx_bytes) = canonical_stripped_tx_with_txid(&psbt.unsigned_tx)?;
 
     Ok(BuiltZeroChangePayJoin {
         direction,
@@ -1121,63 +1253,7 @@ pub fn verify_sweep_payjoin_psbt(
         }
     }
 
-    let mut tx_input_index: HashMap<OutPoint, usize> =
-        HashMap::with_capacity(psbt.unsigned_tx.input.len());
-    for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
-        if tx_input_index.insert(txin.previous_output, idx).is_some() {
-            return Err(ProtoError::DuplicateInput(txin.previous_output));
-        }
-    }
-
-    let mut maker_outpoints: HashSet<OutPoint> =
-        HashSet::with_capacity(expected_maker_inputs.len());
-    for utxo in expected_maker_inputs {
-        let outpoint = utxo.to_outpoint()?;
-        if !maker_outpoints.insert(outpoint) {
-            return Err(ProtoError::DuplicateInput(outpoint));
-        }
-        let expected_txout = utxo.to_txout()?;
-        let Some(&idx) = tx_input_index.get(&outpoint) else {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "missing expected maker input {outpoint}"
-            )));
-        };
-
-        let Some(ref actual_txout) = psbt.inputs[idx].witness_utxo else {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "missing witness_utxo for maker input {outpoint}"
-            )));
-        };
-        if actual_txout != &expected_txout {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "witness_utxo mismatch for maker input {outpoint}"
-            )));
-        }
-    }
-
-    let has_taker_input = psbt
-        .unsigned_tx
-        .input
-        .iter()
-        .any(|txin| !maker_outpoints.contains(&txin.previous_output));
-    if !has_taker_input {
-        return Err(ProtoError::InvalidPsbt(
-            "sweep payjoin PSBT must include at least one non-maker (taker) input".into(),
-        ));
-    }
-
-    if let Some(required_op) = required_taker_outpoint {
-        if !tx_input_index.contains_key(&required_op) {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "missing required PoDLE taker outpoint {required_op}"
-            )));
-        }
-        if maker_outpoints.contains(&required_op) {
-            return Err(ProtoError::InvalidPsbt(format!(
-                "required PoDLE taker outpoint {required_op} cannot be a maker input"
-            )));
-        }
-    }
+    verify_maker_inputs_and_podle(psbt, expected_maker_inputs, required_taker_outpoint)?;
 
     if psbt.unsigned_tx.output.len() != 2 {
         return Err(ProtoError::InvalidPsbt(format!(
@@ -1219,17 +1295,7 @@ pub fn verify_sweep_payjoin_psbt(
         )));
     }
 
-    let stripped_bytes = canonical_stripped_tx(&psbt.unsigned_tx)?;
-    let parsed = LicashTransaction::parse(&stripped_bytes, MAX_LICASH_TX_BYTES)
-        .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
-
-    let txid = psbt.unsigned_tx.compute_txid();
-    if parsed.txid() != txid.to_byte_array() {
-        return Err(ProtoError::LicashTx(
-            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
-        ));
-    }
-
+    let (txid, _, stripped_bytes) = canonical_stripped_tx_with_txid(&psbt.unsigned_tx)?;
     Ok((txid, stripped_bytes))
 }
 
@@ -1296,20 +1362,13 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             .zip(partial.inputs.iter())
             .enumerate()
         {
-            if src
-                .sighash_type
-                .is_some_and(|ty| ty != required_sighash)
-            {
+            if src.sighash_type.is_some_and(|ty| ty != required_sighash) {
                 return Err(ProtoError::InvalidPsbt(format!(
                     "partial PSBT #{partial_idx} input {input_idx} specifies non-SIGHASH_ALL sighash_type ({:?})",
                     src.sighash_type
                 )));
             }
-            if src
-                .final_script_sig
-                .as_ref()
-                .is_some_and(|s| !s.is_empty())
-            {
+            if src.final_script_sig.as_ref().is_some_and(|s| !s.is_empty()) {
                 return Err(ProtoError::InvalidPsbt(format!(
                     "partial PSBT #{partial_idx} input {input_idx} contains non-empty final_script_sig"
                 )));
@@ -1348,7 +1407,9 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             if let Some(ref src_witness) = src.final_script_witness {
                 if !src_witness.is_empty() {
                     match &dst.final_script_witness {
-                        Some(dst_witness) if !dst_witness.is_empty() && dst_witness != src_witness => {
+                        Some(dst_witness)
+                            if !dst_witness.is_empty() && dst_witness != src_witness =>
+                        {
                             return Err(ProtoError::InvalidPsbt(format!(
                                 "conflicting final_script_witness on input {input_idx}"
                             )));
@@ -1363,6 +1424,8 @@ pub fn merge_and_finalize_p2wpkh_psbt(
     }
 
     // Finalize any P2WPKH inputs that have `partial_sigs` but no `final_script_witness` yet.
+    let mut witness_utxos: Vec<Option<TxOut>> = Vec::with_capacity(merged.inputs.len());
+    let mut sighash_cache = SighashCache::new(&merged.unsigned_tx);
     for (input_idx, input) in merged.inputs.iter_mut().enumerate() {
         if input
             .final_script_sig
@@ -1376,7 +1439,22 @@ pub fn merge_and_finalize_p2wpkh_psbt(
 
         if let Some(ref existing_witness) = input.final_script_witness {
             if !existing_witness.is_empty() {
-                validate_p2wpkh_witness(input_idx, existing_witness, input.witness_utxo.as_ref())?;
+                validate_p2wpkh_witness(
+                    input_idx,
+                    &mut sighash_cache,
+                    existing_witness,
+                    input.witness_utxo.as_ref(),
+                )?;
+                // Reject any partial_sigs that conflict with the finalized witness.
+                for (&pubkey, &sig) in &input.partial_sigs {
+                    let expected = Witness::p2wpkh(&sig, &pubkey.inner);
+                    if &expected != existing_witness {
+                        return Err(ProtoError::InvalidPsbt(format!(
+                            "conflicting partial_sigs and final_script_witness on input {input_idx}"
+                        )));
+                    }
+                }
+                witness_utxos.push(input.witness_utxo.clone());
                 input.partial_sigs.clear();
                 input.sighash_type = None;
                 input.bip32_derivation.clear();
@@ -1385,7 +1463,9 @@ pub fn merge_and_finalize_p2wpkh_psbt(
         }
 
         if input.partial_sigs.is_empty() {
-            return Err(ProtoError::MissingSignature { input_index: input_idx });
+            return Err(ProtoError::MissingSignature {
+                input_index: input_idx,
+            });
         }
         if input.partial_sigs.len() > 1 {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -1421,26 +1501,22 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             )));
         }
 
-        input.final_script_witness = Some(Witness::p2wpkh(&sig, &pubkey.inner));
+        let witness = Witness::p2wpkh(&sig, &pubkey.inner);
+        validate_p2wpkh_witness(input_idx, &mut sighash_cache, &witness, Some(utxo))?;
+        witness_utxos.push(Some(utxo.clone()));
+        input.final_script_witness = Some(witness);
         input.partial_sigs.clear();
         input.sighash_type = None;
         input.bip32_derivation.clear();
     }
 
+    let expected_txid = base.unsigned_tx.compute_txid();
     let tx = merged
-        .clone()
         .extract_tx()
         .map_err(|err| ProtoError::InvalidPsbt(format!("failed to extract transaction: {err}")))?;
 
-    if tx.compute_txid() != base.unsigned_tx.compute_txid() {
-        return Err(ProtoError::InvalidPsbt(format!(
-            "extracted transaction txid {} does not match base unsigned_tx txid {}",
-            tx.compute_txid(),
-            base.unsigned_tx.compute_txid()
-        )));
-    }
-
-    verify_finalized_p2wpkh_tx(&tx, &merged)?;
+    let utxo_refs: Vec<Option<&TxOut>> = witness_utxos.iter().map(|u| u.as_ref()).collect();
+    verify_finalized_p2wpkh_tx_with_utxos(&tx, expected_txid, &utxo_refs)?;
 
     Ok(tx)
 }
@@ -1453,8 +1529,10 @@ pub fn build_conflict_tx(
     refund_address: &Address,
     miner_fee_sat: u64,
 ) -> Result<Psbt, ProtoError> {
+    let refund_spk = refund_address.script_pubkey();
+    let min_refund_sat = DUST_LIMIT_SAT.max(refund_spk.minimal_non_dust().to_sat());
     let required = miner_fee_sat
-        .checked_add(DUST_LIMIT_SAT)
+        .checked_add(min_refund_sat)
         .ok_or(ProtoError::ArithmeticOverflow("conflict tx fee + dust"))?;
     if taker_input.amount_sat < required {
         return Err(ProtoError::InsufficientFunds {
@@ -1465,6 +1543,11 @@ pub fn build_conflict_tx(
 
     let outpoint = taker_input.to_outpoint()?;
     let witness_utxo = taker_input.to_txout()?;
+    if !witness_utxo.script_pubkey.is_p2wpkh() {
+        return Err(ProtoError::InvalidPsbt(
+            "conflict transaction input witness_utxo scriptPubKey must be P2WPKH".into(),
+        ));
+    }
     let refund_sat = taker_input.amount_sat - miner_fee_sat;
 
     let tx = Transaction {
@@ -1478,7 +1561,7 @@ pub fn build_conflict_tx(
         }],
         output: vec![TxOut {
             value: Amount::from_sat(refund_sat),
-            script_pubkey: refund_address.script_pubkey(),
+            script_pubkey: refund_spk,
         }],
     };
 
@@ -1495,13 +1578,27 @@ pub fn psbt_to_base64(psbt: &Psbt) -> String {
 
 /// Decodes a standard base64 string into a [`Psbt`].
 pub fn psbt_from_base64(encoded: &str) -> Result<Psbt, ProtoError> {
-    let bytes = BASE64_STANDARD.decode(encoded.trim())?;
+    let trimmed = encoded.trim();
+    let max_b64_len = (MAX_PSBT_BYTES / 3 + 1) * 4;
+    if trimmed.len() > max_b64_len {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "encoded PSBT length ({} bytes) exceeds maximum ({max_b64_len} bytes)",
+            trimmed.len()
+        )));
+    }
+    let bytes = BASE64_STANDARD.decode(trimmed)?;
+    if bytes.len() > MAX_PSBT_BYTES {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "decoded PSBT length ({} bytes) exceeds maximum ({MAX_PSBT_BYTES} bytes)",
+            bytes.len()
+        )));
+    }
     Psbt::deserialize(&bytes).map_err(|err| ProtoError::InvalidPsbt(err.to_string()))
 }
 
-/// Serializes `tx` into canonical non-witness bytes and validates them with
-/// [`licash::chain::Transaction::parse`].
-pub fn canonical_stripped_tx(tx: &Transaction) -> Result<Vec<u8>, ProtoError> {
+fn canonical_stripped_tx_with_txid(
+    tx: &Transaction,
+) -> Result<(Txid, [u8; 32], Vec<u8>), ProtoError> {
     for (idx, input) in tx.input.iter().enumerate() {
         if !input.script_sig.is_empty() {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -1514,8 +1611,22 @@ pub fn canonical_stripped_tx(tx: &Transaction) -> Result<Vec<u8>, ProtoError> {
         input.witness.clear();
     }
     let bytes = consensus_serialize(&stripped);
-    LicashTransaction::parse(&bytes, MAX_LICASH_TX_BYTES)
+    let parsed = LicashTransaction::parse(&bytes, MAX_LICASH_TX_BYTES)
         .map_err(|err| ProtoError::LicashTx(err.to_string()))?;
+    let txid = tx.compute_txid();
+    let txid_bytes = txid.to_byte_array();
+    if parsed.txid() != txid_bytes {
+        return Err(ProtoError::LicashTx(
+            "licash parsed txid does not match bitcoin::Transaction::compute_txid".into(),
+        ));
+    }
+    Ok((txid, txid_bytes, bytes))
+}
+
+/// Serializes `tx` into canonical non-witness bytes and validates them with
+/// [`licash::chain::Transaction::parse`].
+pub fn canonical_stripped_tx(tx: &Transaction) -> Result<Vec<u8>, ProtoError> {
+    let (_, _, bytes) = canonical_stripped_tx_with_txid(tx)?;
     Ok(bytes)
 }
 
@@ -1591,9 +1702,7 @@ mod tests {
             partial.inputs[input_index].final_script_witness =
                 Some(Witness::p2wpkh(&sig, &key.pk.inner));
         } else {
-            partial.inputs[input_index]
-                .partial_sigs
-                .insert(key.pk, sig);
+            partial.inputs[input_index].partial_sigs.insert(key.pk, sig);
         }
         partial
     }
@@ -1970,7 +2079,11 @@ mod tests {
         let m2_partial = sign_p2wpkh_input(&built.psbt, m2_idx, &m2_in, true);
 
         // Missing Maker 2 signature must fail
-        assert!(merge_and_finalize_p2wpkh_psbt(&built.psbt, &[taker_partial.clone(), m1_partial.clone()]).is_err());
+        assert!(merge_and_finalize_p2wpkh_psbt(
+            &built.psbt,
+            &[taker_partial.clone(), m1_partial.clone()]
+        )
+        .is_err());
 
         // Merging all three succeeds and preserves exact txid & canonical stripped bytes
         let final_tx =
@@ -2002,7 +2115,9 @@ mod tests {
         };
 
         // 0 makers rejected
-        assert!(build_changeless_coinjoin(RoundMode::CoinJoin, 50_000, 1_000, &taker, &[]).is_err());
+        assert!(
+            build_changeless_coinjoin(RoundMode::CoinJoin, 50_000, 1_000, &taker, &[]).is_err()
+        );
 
         // 64 makers rejected (> MAX_MAKERS_PER_ROUND = 63)
         let too_many: Vec<MakerContribution> = (0u8..64)
@@ -2018,7 +2133,10 @@ mod tests {
                 }
             })
             .collect();
-        assert!(build_changeless_coinjoin(RoundMode::CoinJoin, 50_000, 1_000, &taker, &too_many).is_err());
+        assert!(
+            build_changeless_coinjoin(RoundMode::CoinJoin, 50_000, 1_000, &taker, &too_many)
+                .is_err()
+        );
 
         // 63 makers accepted
         let max_makers = &too_many[..MAX_MAKERS_PER_ROUND];
@@ -2026,7 +2144,10 @@ mod tests {
             build_changeless_coinjoin(RoundMode::CoinJoin, 50_000, 5_000, &taker, max_makers)
                 .unwrap();
         assert_eq!(built_max.payees.len(), MAX_MAKERS_PER_ROUND);
-        assert_eq!(built_max.psbt.unsigned_tx.output.len(), MAX_MAKERS_PER_ROUND + 2);
+        assert_eq!(
+            built_max.psbt.unsigned_tx.output.len(),
+            MAX_MAKERS_PER_ROUND + 2
+        );
 
         // Insufficient funds (negative taker change) rejected
         let poor_taker = TakerContribution {
@@ -2197,7 +2318,10 @@ mod tests {
         // 2-in, 2-out: (42 + 544 + 248) = 834 WU -> ceil(834 / 4) = 209 vB
         assert_eq!(estimate_p2wpkh_tx_vbytes(2, 2), 209);
         // Saturates safely on extreme counts without panic
-        assert_eq!(estimate_p2wpkh_tx_vbytes(usize::MAX, usize::MAX), u64::MAX.div_ceil(4));
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes(usize::MAX, usize::MAX),
+            u64::MAX.div_ceil(4)
+        );
     }
 
     #[test]
@@ -2265,10 +2389,11 @@ mod tests {
         assert_eq!(total_in, total_out + miner_fee_sat);
         assert!(outputs
             .iter()
-            .any(|o| o.script_pubkey == recipient.addr.script_pubkey() && o.value.to_sat() == payment_sat));
-        assert!(outputs
-            .iter()
-            .any(|o| o.script_pubkey == maker_out.addr.script_pubkey() && o.value.to_sat() == 79_000));
+            .any(|o| o.script_pubkey == recipient.addr.script_pubkey()
+                && o.value.to_sat() == payment_sat));
+        assert!(outputs.iter().any(
+            |o| o.script_pubkey == maker_out.addr.script_pubkey() && o.value.to_sat() == 79_000
+        ));
 
         // LicashTransaction::parse compatibility
         let parsed = LicashTransaction::parse(&built.unsigned_tx_bytes, MAX_LICASH_TX_BYTES)
@@ -2691,9 +2816,7 @@ mod tests {
             partial.inputs[input_index].final_script_witness =
                 Some(Witness::p2wpkh(&sig, &key.pk.inner));
         } else {
-            partial.inputs[input_index]
-                .partial_sigs
-                .insert(key.pk, sig);
+            partial.inputs[input_index].partial_sigs.insert(key.pk, sig);
         }
         partial
     }
@@ -2797,11 +2920,10 @@ mod tests {
             EcdsaSighashType::NonePlusAnyoneCanPay,
             true,
         );
-        assert!(merge_and_finalize_p2wpkh_psbt(
-            &built_sweep.psbt,
-            &[taker_bad_witness, maker_ok],
-        )
-        .is_err());
+        assert!(
+            merge_and_finalize_p2wpkh_psbt(&built_sweep.psbt, &[taker_bad_witness, maker_ok],)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2929,11 +3051,7 @@ mod tests {
         let mut taker_with_ss = sign_p2wpkh_input(&built.psbt, taker_idx, &taker_in, false);
         taker_with_ss.inputs[taker_idx].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
         let maker_ok = sign_p2wpkh_input(&built.psbt, maker_idx, &maker_in, false);
-        assert!(merge_and_finalize_p2wpkh_psbt(
-            &built.psbt,
-            &[taker_with_ss, maker_ok],
-        )
-        .is_err());
+        assert!(merge_and_finalize_p2wpkh_psbt(&built.psbt, &[taker_with_ss, maker_ok],).is_err());
 
         // canonical_stripped_tx rejects non-empty script_sig
         let mut tx_with_ss = built.psbt.unsigned_tx.clone();
@@ -3147,22 +3265,34 @@ mod tests {
 
         // 2-in, 1-P2WPKH + 1-P2TR: (42 + 544 + 124 + 172) = 882 WU -> ceil(882 / 4) = 221 vB
         assert_eq!(
-            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2tr_spk.as_script()]),
+            estimate_p2wpkh_tx_vbytes_for_outputs(
+                2,
+                &[p2wpkh_spk.as_script(), p2tr_spk.as_script()]
+            ),
             221
         );
         // 2-in, 1-P2WPKH + 1-P2WSH: same 43-byte output -> 221 vB
         assert_eq!(
-            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2wsh_spk.as_script()]),
+            estimate_p2wpkh_tx_vbytes_for_outputs(
+                2,
+                &[p2wpkh_spk.as_script(), p2wsh_spk.as_script()]
+            ),
             221
         );
         // 2-in, 1-P2WPKH + 1-P2PKH: (42 + 544 + 124 + 136) = 846 WU -> ceil(846 / 4) = 212 vB
         assert_eq!(
-            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2pkh_spk.as_script()]),
+            estimate_p2wpkh_tx_vbytes_for_outputs(
+                2,
+                &[p2wpkh_spk.as_script(), p2pkh_spk.as_script()]
+            ),
             212
         );
         // 2-in, 1-P2WPKH + 1-P2SH: (42 + 544 + 124 + 128) = 838 WU -> ceil(838 / 4) = 210 vB
         assert_eq!(
-            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2sh_spk.as_script()]),
+            estimate_p2wpkh_tx_vbytes_for_outputs(
+                2,
+                &[p2wpkh_spk.as_script(), p2sh_spk.as_script()]
+            ),
             210
         );
 
@@ -3200,5 +3330,101 @@ mod tests {
         .unwrap();
         assert_eq!(estimate_p2wpkh_psbt_vbytes(&built.psbt), 221);
     }
-}
 
+    #[test]
+    fn rejects_invalid_ecdsa_high_s_conflicting_witness_negative_fee_and_oversized_psbt() {
+        let taker_in = test_key(170);
+        let maker_in = test_key(171);
+        let maker_out = test_key(172);
+        let recipient = test_key(173);
+        let mut rng = StdRng::seed_from_u64(9090);
+
+        let taker_utxo = make_utxo(0xb1, 0, 150_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xb2, 0, 80_000, &maker_in.addr);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            90_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            licash_addr(170),
+            300,
+            &mut rng,
+        )
+        .unwrap();
+
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+        let maker_op = maker_utxo.to_outpoint().unwrap();
+        let taker_idx = built
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        let maker_idx = built
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == maker_op)
+            .unwrap();
+        let taker_partial = sign_p2wpkh_input(&built.psbt, taker_idx, &taker_in, false);
+        let maker_partial = sign_p2wpkh_input(&built.psbt, maker_idx, &maker_in, false);
+
+        // 1. Cryptographically invalid signature (signed over wrong message) is rejected
+        let secp = Secp256k1::new();
+        let bogus_msg = Message::from_digest([0x42u8; 32]);
+        let bogus_sig = EcdsaSignature::sighash_all(secp.sign_ecdsa(&bogus_msg, &maker_in.sk));
+        let mut bad_maker_partial = built.psbt.clone();
+        bad_maker_partial.inputs[maker_idx]
+            .partial_sigs
+            .insert(maker_in.pk, bogus_sig);
+        let err = merge_and_finalize_p2wpkh_psbt(
+            &built.psbt,
+            &[taker_partial.clone(), bad_maker_partial],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cryptographic verification failed"),
+            "expected crypto verify failure, got: {err}"
+        );
+
+        // 2. Conflicting partial_sigs vs final_script_witness is rejected
+        let mut conflicting_final = built.psbt.clone();
+        conflicting_final.inputs[maker_idx].final_script_witness =
+            Some(Witness::p2wpkh(&bogus_sig, &maker_in.pk.inner));
+        assert!(merge_and_finalize_p2wpkh_psbt(
+            &built.psbt,
+            &[
+                taker_partial.clone(),
+                maker_partial.clone(),
+                conflicting_final
+            ]
+        )
+        .is_err());
+
+        // 3. Negative fee (outputs > inputs) rejected by unsigned PSBT validator
+        let mut neg_fee = built.psbt.clone();
+        neg_fee.unsigned_tx.output[0].value = Amount::from_sat(300_000);
+        assert!(validate_unsigned_psbt_invariants(&neg_fee).is_err());
+
+        // 4. Disallowed metadata (unknown global entry) rejected
+        let mut with_unknown = built.psbt.clone();
+        with_unknown.unknown.insert(
+            bitcoin::psbt::raw::Key {
+                type_value: 0xfe,
+                key: vec![1, 2],
+            },
+            vec![3, 4],
+        );
+        assert!(validate_unsigned_psbt_invariants(&with_unknown).is_err());
+
+        // 5. Oversized base64 rejected before decode
+        let huge_b64 = "A".repeat((MAX_PSBT_BYTES / 3 + 2) * 4);
+        assert!(psbt_from_base64(&huge_b64).is_err());
+    }
+}
