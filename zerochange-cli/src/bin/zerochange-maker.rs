@@ -3,6 +3,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,10 +13,11 @@ use licash::spend::ChainProfile;
 use nostr::prelude::ToBech32;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
-use zerochange_btc::{ChainSource, CoreRpcBackend};
+use zerochange_btc::ChainSource;
 use zerochange_cli::{
-    configure_maker_reveal_guard, init_tracing, load_or_create_nostr_keys, open_licash_wallet,
-    open_licash_wallet_offline, parse_network, parse_socks5_addr, wire_chain_checkpoints,
+    configure_maker_reveal_guard, init_tracing, load_or_create_nostr_keys, open_bitcoin_backend,
+    open_licash_wallet, open_licash_wallet_offline, parse_network, parse_socks5_addr,
+    wire_chain_checkpoints, ContractHeadroom,
 };
 use zerochange_core::{build_nostr_client, MakerConfig, MakerService, NostrMakerNode};
 use zerochange_proto::{MakerOffer, RoundMode, NOSTR_OFFER_KIND};
@@ -35,6 +37,23 @@ struct MakerCli {
     /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/maker).
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
     rpc_url: String,
+
+    /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
+    /// BDK wallet instead of Bitcoin Core's wallet RPC (synced via `--rpc-url`).
+    #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
+    bdk_descriptor: Option<String>,
+
+    /// Optional BDK P2WPKH internal (change) descriptor; inferred from `--bdk-descriptor` if omitted.
+    #[arg(long, env = "ZEROCHANGE_BDK_CHANGE_DESCRIPTOR")]
+    bdk_change_descriptor: Option<String>,
+
+    /// Optional path to the BDK wallet persistence store (defaults to `<wallet>.bdk.store`).
+    #[arg(long)]
+    bdk_db: Option<PathBuf>,
+
+    /// Optional starting block height when syncing a fresh BDK wallet from `--rpc-url`.
+    #[arg(long)]
+    bdk_birthday: Option<u32>,
 
     /// Bitcoin / LiCash network: regtest, mutinynet, signet, or bitcoin (mainnet).
     #[arg(long, default_value = "mutinynet")]
@@ -307,13 +326,26 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    configure_maker_reveal_guard(&wallet, chain_profile, args.allow_unprotected_dev)?;
+    configure_maker_reveal_guard(
+        &wallet,
+        &args.wallet,
+        chain_profile,
+        args.allow_unprotected_dev,
+    )?;
 
-    let btc = Arc::new(
-        CoreRpcBackend::new(&args.rpc_url, btc_network, chain_profile)
-            .context("failed to initialize Bitcoin Core RPC backend")?,
-    );
+    let btc = open_bitcoin_backend(
+        &args.rpc_url,
+        btc_network,
+        chain_profile,
+        &args.wallet,
+        args.bdk_descriptor.as_deref(),
+        args.bdk_change_descriptor.as_deref(),
+        args.bdk_db.as_deref(),
+        args.bdk_birthday,
+    )?;
+    btc.sync().await?;
     let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
+    let shared_tip = Arc::new(AtomicU32::new(tip.height));
 
     let maker_id = args
         .maker_id
@@ -321,10 +353,39 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| default_maker_id_from_address(&wallet.address().to_bytes()));
     let config = args.build_config(chain_profile, maker_id);
 
-    let maker = Arc::new(
-        MakerService::open(Arc::clone(&wallet), Arc::clone(&btc), config.clone())
+    let maker = if args.allow_unprotected_dev {
+        Arc::new(
+            MakerService::open(Arc::clone(&wallet), Arc::clone(&btc), config.clone())
+                .context("failed to open Maker state database")?,
+        )
+    } else {
+        let min_remaining = config.max_expiry_blocks.saturating_add(config.min_depth);
+        let headroom = Arc::new(ContractHeadroom::new(
+            Arc::clone(&wallet),
+            args.wallet.clone(),
+            config.hub_url.clone(),
+            Arc::clone(&shared_tip),
+            config.max_ecash_change_sat,
+            min_remaining,
+        ));
+        let svc = Arc::new(
+            MakerService::open_with_headroom(
+                Arc::clone(&wallet),
+                Arc::clone(&btc),
+                config.clone(),
+                headroom,
+            )
             .context("failed to open Maker state database")?,
-    );
+        );
+        if svc.available_headroom_sat() == 0 {
+            tracing::warn!(
+                hub = %config.hub_url,
+                wallet = %args.wallet.display(),
+                "no live graph-20+ recovery contract headroom available for this hub; Maker will advertise 0 headroom until a live contract covers this hub (or pass --allow-unprotected-dev on test networks)"
+            );
+        }
+        svc
+    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -385,6 +446,7 @@ async fn main() -> anyhow::Result<()> {
     let poll_maker = Arc::clone(&maker);
     let poll_wallet = Arc::clone(&wallet);
     let poll_btc = Arc::clone(&btc);
+    let poll_tip = Arc::clone(&shared_tip);
     let poll_secs = args.poll_secs;
     let mut poll_shutdown_rx = shutdown_rx.clone();
 
@@ -401,8 +463,12 @@ async fn main() -> anyhow::Result<()> {
                     break;
                 }
                 _ = ticker.tick() => {
+                    if let Err(err) = poll_btc.sync().await {
+                        tracing::warn!(%err, "failed to sync BDK wallet");
+                    }
                     match poll_btc.tip().await {
                         Ok(tip) => {
+                            poll_tip.store(tip.height, Ordering::Relaxed);
                             poll_wallet.saw_tip(tip.height);
                             tracing::debug!(tip_height = tip.height, "refreshed Bitcoin chain tip");
                         }

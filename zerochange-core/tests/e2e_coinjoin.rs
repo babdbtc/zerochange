@@ -17,7 +17,8 @@ use licash_wallet::{LockState, Msat, TxLockTerms};
 use reqwest::StatusCode;
 use tokio::net::TcpListener;
 use zerochange_btc::{
-    BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, SimChain, SimWallet, SplitBackend,
+    BdkWallet, BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, SimChain, SimWallet,
+    SplitBackend,
 };
 use zerochange_core::{
     CoinJoinOutcome, HeadroomContext, HeadroomProvider, HttpTransport, MakerConfig, MakerService,
@@ -111,6 +112,7 @@ async fn changeless_coinjoin_3_makers_happy_path() {
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::CoinJoin,
                 equal_sat,
+                payment_sat: None,
                 miner_fee_sat,
                 conflict_fee_sat: 1_000,
                 min_makers: 3,
@@ -231,6 +233,7 @@ async fn flaky_maker_abort_triggers_conflict_and_tx_lock_refund() {
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::CoinJoin,
                 equal_sat: 5_000_000,
+                payment_sat: None,
                 miner_fee_sat: 2_000,
                 conflict_fee_sat: 1_500,
                 min_makers: 3,
@@ -321,6 +324,7 @@ async fn taker_withholding_pays_makers_by_default_at_expiry() {
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::CoinJoin,
                 equal_sat,
+                payment_sat: None,
                 miner_fee_sat: 2_000,
                 conflict_fee_sat: 1_000,
                 min_makers: 2,
@@ -408,6 +412,7 @@ async fn two_party_changeless_payjoin_change_to_ecash() {
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::PayJoin,
                 equal_sat: payment_sat,
+                payment_sat: None,
                 miner_fee_sat,
                 conflict_fee_sat: 1_000,
                 min_makers: 1,
@@ -647,6 +652,7 @@ async fn abort_requires_valid_token_and_is_rejected_after_sign() {
         }],
         equal_address: taker_btc.new_address(),
         change_address: taker_btc.new_address(),
+        payment_sat: None,
     };
     let maker_equal_address = Address::from_str(&fill_resp.equal_address)
         .expect("parse maker equal address")
@@ -871,6 +877,7 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::CoinJoin,
                 equal_sat,
+                payment_sat: None,
                 miner_fee_sat: 2_000,
                 conflict_fee_sat: 1_000,
                 min_makers: 1,
@@ -1021,6 +1028,7 @@ async fn broadcast_failure_after_lock_triggers_automatic_conflict_refund() {
                 hub_url: HUB_URL.to_string(),
                 mode: RoundMode::CoinJoin,
                 equal_sat: 5_000_000,
+                payment_sat: None,
                 miner_fee_sat: 2_000,
                 conflict_fee_sat: 1_500,
                 min_makers: 2,
@@ -1145,6 +1153,7 @@ async fn maker_rejects_psbt_spending_unoffered_maker_utxo() {
         ],
         equal_address: taker_btc.new_address(),
         change_address: taker_btc.new_address(),
+        payment_sat: None,
     };
     let maker_equal_address = Address::from_str(&fill_resp.equal_address)
         .expect("parse address")
@@ -1257,6 +1266,7 @@ async fn concurrent_sign_and_abort_requests_cannot_race() {
         }],
         equal_address: taker_btc.new_address(),
         change_address: taker_btc.new_address(),
+        payment_sat: None,
     };
     let maker_equal_address = Address::from_str(&fill_resp.equal_address)
         .expect("parse address")
@@ -1392,4 +1402,208 @@ async fn custom_headroom_provider_overrides_static_cap() {
         .await
         .expect("fill must succeed once dynamic provider allows 60_000 sat");
     assert_eq!(maker.available_headroom_sat(), 60_000 - fill.total_payout_sat());
+}
+
+#[tokio::test]
+async fn arbitrary_amount_2_party_payjoin_zero_equal_fingerprint() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    let merchant_btc = Arc::new(sim.new_wallet("merchant"));
+    let merchant_address = merchant_btc.new_address();
+
+    // Taker funds 3_602_000 sat; LP funds 5_125_000 sat with equal_sat = 5_000_000 -> LP excess = 125_000.
+    // Merchant payment = 3_725_000 sat, miner fee = 1_500 sat:
+    // Taker residual = (3_602_000 + 125_000) - 3_725_000 - 1_500 = 500 sat (< 546 dust, absorbed!).
+    // Result: 2-input, 2-output PayJoin (3_725_000 sat + 5_000_000 sat) — ZERO equal outputs, ZERO change outputs!
+    sim.fund(&taker_btc, 3_602_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 171, None).await;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), 400_000);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let mut lp_cfg = default_maker_config("payjoin-arb-lp");
+    lp_cfg.modes = vec![RoundMode::PayJoin];
+    let lp_fund = 5_125_000u64;
+    let lp = spawn_maker(&hub, &sim, 172, lp_cfg, lp_fund).await;
+
+    let lp_equal_sat = 5_000_000u64;
+    let payment_sat = 3_725_000u64;
+    let miner_fee_sat = 1_500u64;
+    let depth = 1u32;
+
+    let transport = HttpTransport::direct(vec![lp.url.clone()]).expect("HttpTransport::direct");
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
+    let outcome = taker
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::PayJoin,
+                equal_sat: lp_equal_sat,
+                payment_sat: Some(payment_sat),
+                miner_fee_sat,
+                conflict_fee_sat: 1_000,
+                min_makers: 1,
+                lock_expiry_blocks: 30,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: Some(merchant_address.clone()),
+                skip_broadcast_for_test: false,
+            },
+        )
+        .await
+        .expect("arbitrary-amount payjoin run_round");
+
+    let (txid, tx, lock_id, taker_change_sat, effective_miner_fee_sat) = match outcome {
+        CoinJoinOutcome::Broadcast {
+            txid,
+            tx,
+            lock_id,
+            taker_change_sat,
+            effective_miner_fee_sat,
+            ..
+        } => (txid, tx, lock_id, taker_change_sat, effective_miner_fee_sat),
+        other => panic!("expected Broadcast, got {other:?}"),
+    };
+
+    // Literally 2 inputs and 2 distinct-value outputs (ZERO equal-output fingerprint, ZERO change outputs!).
+    assert_eq!(tx.input.len(), 2);
+    assert_eq!(tx.output.len(), 2);
+    assert_eq!(taker_change_sat, None);
+    assert_eq!(effective_miner_fee_sat, 2_000); // 1_500 + 500 absorbed dust
+
+    let merchant_vals: Vec<u64> = tx
+        .output
+        .iter()
+        .filter(|o| o.script_pubkey == merchant_address.script_pubkey())
+        .map(|o| o.value.to_sat())
+        .collect();
+    assert_eq!(merchant_vals, vec![payment_sat]);
+    assert_eq!(
+        tx.output
+            .iter()
+            .filter(|o| o.value.to_sat() == lp_equal_sat)
+            .count(),
+        1
+    );
+
+    // Mine and verify on-chain merchant receipt + off-chain LP settlement.
+    sim.mine(1 + depth);
+    hub.sync_from_sim(&sim);
+
+    let merchant_utxos = merchant_btc.list_unspent(1).await.expect("merchant utxos");
+    assert_eq!(merchant_utxos.len(), 1);
+    assert_eq!(merchant_utxos[0].amount_sat, payment_sat);
+
+    let expected_lp_payout = (lp_fund - lp_equal_sat) + lp.service.offer().fee_for(lp_equal_sat);
+    let settled = lp.service.poll_settlements().await.expect("lp settlements");
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].settled, Some(Settled::Pay));
+    assert_eq!(held_ecash(&lp.licash.wallet), Msat::sats(expected_lp_payout));
+
+    let taker_lock = taker_licash
+        .wallet
+        .follow_lock(&lock_id)
+        .await
+        .expect("follow_lock");
+    assert_eq!(taker_lock.state, LockState::Paid(txid.to_byte_array()));
+}
+
+/// Full end-to-end changeless CoinJoin with real PoDLE proofs using BDK P2WPKH descriptor
+/// wallets (`BdkWallet` + `SplitBackend<SimChain, BdkWallet>`) for both Taker and Maker.
+#[tokio::test]
+async fn bdk_taker_and_maker_changeless_coinjoin_with_podle() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let (taker_ext, taker_int) = BdkWallet::generate_descriptors(Network::Regtest).unwrap();
+    let taker_bdk = BdkWallet::open(Network::Regtest, &taker_ext, &taker_int, None).unwrap();
+    let taker_addr = taker_bdk.new_address().unwrap();
+    sim.fund_address(&taker_addr, 5_500_000).unwrap();
+
+    let (maker_ext, maker_int) = BdkWallet::generate_descriptors(Network::Regtest).unwrap();
+    let maker_bdk = BdkWallet::open(Network::Regtest, &maker_ext, &maker_int, None).unwrap();
+    let maker_addr = maker_bdk.new_address().unwrap();
+    let maker_fund = 5_075_000u64;
+    sim.fund_address(&maker_addr, maker_fund).unwrap();
+
+    taker_bdk.sync_from_sim(&sim).unwrap();
+    maker_bdk.sync_from_sim(&sim).unwrap();
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 181, None).await;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), 400_000);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let maker_licash = create_licash_wallet(&hub, 182, Some(&sim)).await;
+    let maker_backend = Arc::new(SplitBackend::new(sim.clone(), maker_bdk.clone()));
+    let mut maker_cfg = default_maker_config("bdk-maker");
+    maker_cfg.require_podle = true; // Verify real PoDLE proof derived from BDK Taker descriptor!
+    let maker_service = Arc::new(
+        MakerService::open(maker_licash.wallet.clone(), maker_backend, maker_cfg)
+            .expect("MakerService::open"),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let maker_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = maker_service.clone().router();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let equal_sat = 5_000_000u64;
+    let miner_fee_sat = 2_000u64;
+    let depth = 1u32;
+
+    let taker_backend = Arc::new(SplitBackend::new(sim.clone(), taker_bdk.clone()));
+    let transport = HttpTransport::direct(vec![maker_url]).unwrap();
+    let taker = TakerClient::new(taker_licash.wallet.clone(), taker_backend);
+    let outcome = taker
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat,
+                payment_sat: None,
+                miner_fee_sat,
+                conflict_fee_sat: 1_000,
+                min_makers: 1,
+                lock_expiry_blocks: 40,
+                min_depth: depth,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
+        .await
+        .expect("BDK CoinJoin with PoDLE must succeed");
+
+    let (txid, lock_id) = match outcome {
+        CoinJoinOutcome::Broadcast { txid, lock_id, .. } => (txid, lock_id),
+        other => panic!("expected Broadcast, got {other:?}"),
+    };
+
+    sim.mine(1 + depth);
+    hub.sync_from_sim(&sim);
+    taker_bdk.sync_from_sim(&sim).unwrap();
+    maker_bdk.sync_from_sim(&sim).unwrap();
+
+    // Maker BDK wallet holds ONLY its single confirmed 5_000_000 sat equal output (zero change!).
+    let maker_utxos = maker_bdk.list_unspent(1).await.unwrap();
+    assert_eq!(maker_utxos.len(), 1);
+    assert_eq!(maker_utxos[0].amount_sat, equal_sat);
+
+    // Maker settles exact (excess + fee) in real LiCash ecash notes.
+    let expected_payout = (maker_fund - equal_sat) + maker_service.offer().fee_for(equal_sat);
+    let settled = maker_service.poll_settlements().await.unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].settled, Some(Settled::Pay));
+    assert_eq!(held_ecash(&maker_licash.wallet), Msat::sats(expected_payout));
+
+    let taker_lock = taker_licash.wallet.follow_lock(&lock_id).await.unwrap();
+    assert_eq!(taker_lock.state, LockState::Paid(txid.to_byte_array()));
 }

@@ -25,6 +25,9 @@ pub struct RoundConfig {
     pub hub_url: String,
     pub mode: RoundMode,
     pub equal_sat: u64,
+    /// Optional arbitrary recipient output amount in satoshis for [`RoundMode::PayJoin`].
+    /// When `None`, defaults to `equal_sat`.
+    pub payment_sat: Option<u64>,
     pub miner_fee_sat: u64,
     pub conflict_fee_sat: u64,
     pub min_makers: usize,
@@ -87,6 +90,19 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             return Err(CoreError::Validation(format!(
                 "equal_sat ({}) is below dust limit ({DUST_LIMIT_SAT})",
                 config.equal_sat
+            )));
+        }
+        if config.mode == RoundMode::CoinJoin
+            && config.payment_sat.is_some_and(|p| p != config.equal_sat)
+        {
+            return Err(CoreError::Validation(
+                "payment_sat cannot differ from equal_sat in coin_join mode".into(),
+            ));
+        }
+        let taker_output_sat = config.payment_sat.unwrap_or(config.equal_sat);
+        if taker_output_sat < DUST_LIMIT_SAT {
+            return Err(CoreError::Validation(format!(
+                "payment_sat ({taker_output_sat}) is below dust limit ({DUST_LIMIT_SAT})"
             )));
         }
         if config.min_makers == 0 || config.min_makers > MAX_MAKERS_PER_ROUND {
@@ -300,10 +316,10 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             .iter()
             .try_fold(0u64, |acc, (_, m, _)| acc.checked_add(m.excess_sat))
             .ok_or_else(|| CoreError::Validation("maker excess sum overflow".into()))?;
-        let required_taker_side = config
-            .equal_sat
+        let taker_output_sat = config.payment_sat.unwrap_or(config.equal_sat);
+        let required_taker_side = taker_output_sat
             .checked_add(config.miner_fee_sat)
-            .ok_or_else(|| CoreError::Validation("equal_sat + miner_fee_sat overflow".into()))?;
+            .ok_or_else(|| CoreError::Validation("taker_output_sat + miner_fee_sat overflow".into()))?;
 
         let mut selected_taker = vec![first_utxo];
         let mut sum_taker_in = selected_taker[0].amount_sat;
@@ -360,6 +376,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             inputs: taker_inputs.clone(),
             equal_address: taker_equal_address,
             change_address: taker_change_address.clone(),
+            payment_sat: config.payment_sat,
         };
         let maker_contribs: Vec<MakerContribution> =
             filled.iter().map(|(_, c, _)| c.clone()).collect();

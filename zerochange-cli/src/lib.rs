@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
@@ -13,7 +14,11 @@ use licash_transport::Http;
 use licash_wallet::{Protection, Transport, Wallet};
 use nostr::prelude::{Keys, PublicKey};
 use tracing_subscriber::EnvFilter;
-use zerochange_btc::{ChainSource, ChainTip};
+use zerochange_btc::{
+    BdkWallet, BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, CoreRpcBackend,
+    WalletUtxo,
+};
+use zerochange_core::{HeadroomContext, HeadroomProvider, StaticCapHeadroom};
 
 /// Initialize global `tracing` subscriber writing to `stderr` so `stdout` stays clean
 /// for machine-readable output (`--json`, `--print-nostr-offer`).
@@ -110,6 +115,178 @@ pub async fn open_licash_wallet(
     Ok(wallet)
 }
 
+/// Bitcoin backend selected by CLI flags: either Bitcoin Core's built-in wallet RPC or a
+/// local BDK P2WPKH descriptor wallet paired with Bitcoin Core RPC as its [`ChainSource`].
+pub enum CliBitcoinBackend {
+    CoreRpc(Arc<CoreRpcBackend>),
+    Bdk {
+        rpc: Arc<CoreRpcBackend>,
+        wallet: BdkWallet,
+        birthday: Option<u32>,
+    },
+}
+
+impl CliBitcoinBackend {
+    /// Returns `true` when backed by a local BDK descriptor wallet (supporting Taker PoDLE).
+    pub fn is_bdk(&self) -> bool {
+        matches!(self, Self::Bdk { .. })
+    }
+
+    /// Syncs new blocks from Bitcoin Core RPC when using a BDK descriptor wallet (no-op for Core RPC).
+    pub async fn sync(&self) -> anyhow::Result<()> {
+        if let Self::Bdk {
+            rpc,
+            wallet,
+            birthday,
+        } = self
+        {
+            let height = wallet
+                .sync_from_rpc(rpc, *birthday)
+                .await
+                .context("failed to sync BDK wallet from Bitcoin Core RPC")?;
+            tracing::debug!(bdk_tip_height = height, "synced BDK wallet");
+        }
+        Ok(())
+    }
+}
+
+impl ChainSource for CliBitcoinBackend {
+    fn network(&self) -> bitcoin::Network {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.network(),
+        }
+    }
+
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.tip(),
+        }
+    }
+
+    fn get_txout(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.get_txout(outpoint),
+        }
+    }
+
+    fn broadcast(
+        &self,
+        tx: &bitcoin::Transaction,
+    ) -> BoxFuture<'_, Result<bitcoin::Txid, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.broadcast(tx),
+        }
+    }
+
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.checkpoint(height),
+        }
+    }
+}
+
+impl BitcoinWallet for CliBitcoinBackend {
+    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.list_unspent(min_conf),
+            Self::Bdk { wallet, .. } => wallet.list_unspent(min_conf),
+        }
+    }
+
+    fn fresh_address(&self) -> BoxFuture<'_, Result<bitcoin::Address, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.fresh_address(),
+            Self::Bdk { wallet, .. } => wallet.fresh_address(),
+        }
+    }
+
+    fn sign_psbt_inputs(
+        &self,
+        psbt: &bitcoin::Psbt,
+        inputs_to_sign: &[bitcoin::OutPoint],
+    ) -> BoxFuture<'_, Result<bitcoin::Psbt, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.sign_psbt_inputs(psbt, inputs_to_sign),
+            Self::Bdk { wallet, .. } => wallet.sign_psbt_inputs(psbt, inputs_to_sign),
+        }
+    }
+
+    fn secret_key_for_outpoint(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) => rpc.secret_key_for_outpoint(outpoint),
+            Self::Bdk { wallet, .. } => wallet.secret_key_for_outpoint(outpoint),
+        }
+    }
+}
+
+/// Derive the default sidecar BDK store path (`<wallet_path>.bdk.store`).
+pub fn default_bdk_store_path(wallet_path: &Path) -> PathBuf {
+    let mut os = wallet_path.as_os_str().to_os_string();
+    os.push(".bdk.store");
+    PathBuf::from(os)
+}
+
+/// Derive an internal (change) descriptor from a standard BIP-84 external descriptor ending in
+/// `/0/*)` by replacing the branch index with `/1/*)`.
+pub fn derive_internal_descriptor(external: &str) -> anyhow::Result<String> {
+    let trimmed = external.trim();
+    if let Some(prefix) = trimmed.strip_suffix("/0/*)") {
+        return Ok(format!("{prefix}/1/*)"));
+    }
+    bail!(
+        "cannot infer --bdk-change-descriptor from external descriptor (expected suffix `/0/*)`); pass --bdk-change-descriptor explicitly"
+    );
+}
+
+/// Opens a [`CliBitcoinBackend`] backed either by Bitcoin Core RPC wallet or by a local BDK
+/// descriptor wallet synced from Bitcoin Core RPC.
+#[allow(clippy::too_many_arguments)]
+pub fn open_bitcoin_backend(
+    rpc_url: &str,
+    network: bitcoin::Network,
+    profile: ChainProfile,
+    wallet_path: &Path,
+    bdk_descriptor: Option<&str>,
+    bdk_change_descriptor: Option<&str>,
+    bdk_db: Option<&Path>,
+    bdk_birthday: Option<u32>,
+) -> anyhow::Result<Arc<CliBitcoinBackend>> {
+    let rpc = Arc::new(
+        CoreRpcBackend::new(rpc_url, network, profile)
+            .context("failed to initialize Bitcoin Core RPC backend")?,
+    );
+
+    let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
+        if bdk_change_descriptor.is_some() || bdk_db.is_some() || bdk_birthday.is_some() {
+            bail!("--bdk-change-descriptor, --bdk-db, and --bdk-birthday require --bdk-descriptor");
+        }
+        return Ok(Arc::new(CliBitcoinBackend::CoreRpc(rpc)));
+    };
+
+    let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => derive_internal_descriptor(ext_desc)?,
+    };
+    let store_path = bdk_db
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_bdk_store_path(wallet_path));
+
+    let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
+        .context("failed to initialize BDK P2WPKH descriptor wallet")?;
+
+    Ok(Arc::new(CliBitcoinBackend::Bdk {
+        rpc,
+        wallet,
+        birthday: bdk_birthday,
+    }))
+}
+
 /// Wire a [`ChainSource`]'s checkpoints into `wallet.see_checkpoints(...)` and seed the
 /// wallet's locally observed chain tip via `wallet.saw_tip(tip.height)`.
 pub async fn wire_chain_checkpoints<T: Transport, C: ChainSource + 'static>(
@@ -133,12 +310,15 @@ pub async fn wire_chain_checkpoints<T: Transport, C: ChainSource + 'static>(
 
 /// Configure `wallet.guard_reveals(...)` for a ZeroChange Maker accepting LiCash `tx-lock`s.
 ///
-/// In production, `accept_tx_lock` MUST be backed by a Lichen graph-20+ recovery contract guard
-/// (via `licash-contracts`) so the Maker can claim owed ecash on Bitcoin if the hub defaults.
+/// By default (`allow_unprotected_dev == false`), wires the real Lichen graph-20+ unilateral-exit
+/// recovery contract guard via [`licash_contracts::holder::activation::guard_reveals`] so
+/// `accept_tx_lock` only accepts locks backed by a live recovery contract in `wallet_path`.
+///
 /// When `allow_unprotected_dev` is explicitly enabled on a test network (`regtest`, `signet`,
-/// `mutinynet`), this wires a permissive dev reveal guard for testing against dev/mock hubs.
+/// `mutinynet`), wires a permissive dev reveal guard for testing against dev/mock hubs.
 pub fn configure_maker_reveal_guard<T: Transport>(
     wallet: &Wallet<T>,
+    wallet_path: &Path,
     profile: ChainProfile,
     allow_unprotected_dev: bool,
 ) -> anyhow::Result<()> {
@@ -160,12 +340,109 @@ pub fn configure_maker_reveal_guard<T: Transport>(
         return Ok(());
     }
 
-    bail!(
-        "No Lichen recovery contract guard is configured for `accept_tx_lock`.\n\
-         In production, a ZeroChange Maker must wire `wallet.guard_reveals(...)` via a Lichen graph-20+ \
-         recovery contract (e.g. `licash-contracts`) so owed tx-locks are claimable on Bitcoin if the hub defaults.\n\
-         For testing on regtest/signet/mutinynet against dev or mock hubs, re-run with `--allow-unprotected-dev`."
+    licash_contracts::holder::activation::guard_reveals(wallet, wallet_path);
+    tracing::info!(
+        wallet = %wallet_path.display(),
+        network = %profile.name(),
+        "wired Lichen recovery contract reveal guard via licash-contracts"
     );
+    Ok(())
+}
+
+/// [`HeadroomProvider`] backed by live `licash-contracts` recovery contracts in a wallet file.
+///
+/// Computes remaining protected ecash capacity across live contracts for `hub_url` whose
+/// `assert_height` extends past `tip + min_remaining_blocks`, subtracts unsigned in-flight
+/// Maker reservations, and clamps to `max_ecash_change_sat`. Fails closed to `0` on any error
+/// or when no eligible live contract exists.
+pub struct ContractHeadroom<T: Transport + 'static> {
+    wallet: Arc<Wallet<T>>,
+    wallet_path: PathBuf,
+    hub_url: String,
+    tip: Arc<AtomicU32>,
+    max_ecash_change_sat: u64,
+    min_remaining_blocks: u32,
+}
+
+impl<T: Transport + 'static> ContractHeadroom<T> {
+    pub fn new(
+        wallet: Arc<Wallet<T>>,
+        wallet_path: PathBuf,
+        hub_url: String,
+        tip: Arc<AtomicU32>,
+        max_ecash_change_sat: u64,
+        min_remaining_blocks: u32,
+    ) -> Self {
+        Self {
+            wallet,
+            wallet_path,
+            hub_url,
+            tip,
+            max_ecash_change_sat,
+            min_remaining_blocks,
+        }
+    }
+}
+
+impl<T: Transport + 'static> HeadroomProvider for ContractHeadroom<T> {
+    fn available_headroom_sat(&self, ctx: &HeadroomContext<'_>) -> u64 {
+        let static_cap =
+            StaticCapHeadroom::new(self.max_ecash_change_sat).available_headroom_sat(ctx);
+        if static_cap == 0 {
+            return 0;
+        }
+
+        let tip = self.tip.load(Ordering::Relaxed);
+        if tip == 0 {
+            return 0;
+        }
+
+        let contracts = match licash_contracts::holder::list(&self.wallet_path) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    wallet = %self.wallet_path.display(),
+                    %err,
+                    "failed to list licash-contracts; failing headroom closed to 0"
+                );
+                return 0;
+            }
+        };
+
+        let covered = match licash_contracts::holder::coverage(
+            &self.wallet,
+            &self.wallet_path,
+            &contracts,
+            tip,
+        ) {
+            Ok(map) => map,
+            Err(err) => {
+                tracing::warn!(
+                    wallet = %self.wallet_path.display(),
+                    %err,
+                    "failed to compute licash-contracts coverage; failing headroom closed to 0"
+                );
+                return 0;
+            }
+        };
+
+        let target_hub = self.hub_url.trim_end_matches('/');
+        let min_assert_height = tip.saturating_add(self.min_remaining_blocks);
+
+        let contract_remaining: u64 = contracts
+            .iter()
+            .filter(|c| c.hub.trim_end_matches('/') == target_hub)
+            .filter(|c| c.live(tip) && c.assert_height > min_assert_height)
+            .fold(0u64, |acc, c| {
+                let used = covered.get(&c.id).copied().unwrap_or(0);
+                let free = u64::from(c.cap).saturating_sub(used);
+                acc.saturating_add(free)
+            });
+
+        contract_remaining
+            .saturating_sub(ctx.reserved_unsigned_sat)
+            .min(static_cap)
+    }
 }
 
 /// Parse a SOCKS5 proxy address given either as `<ip>:<port>` (e.g. `127.0.0.1:9050`)
@@ -327,26 +604,112 @@ mod tests {
     }
 
     #[test]
-    fn reveal_guard_rejects_mainnet_and_unprotected_default() {
+    fn reveal_guard_wires_contracts_by_default_and_forbids_dev_on_mainnet() {
         let dir = tempfile::tempdir().unwrap();
         let wallet_path = dir.path().join("wallet.sqlite");
         let http = Http::new(None).unwrap();
-        let wallet =
+        let wallet = Arc::new(
             Wallet::create(&wallet_path, &[9u8; 32], ChainProfile::Core30DefaultRegtest, http)
-                .unwrap();
+                .unwrap(),
+        );
 
-        // Default (false) fails clearly with instructions.
-        let err = configure_maker_reveal_guard(&wallet, ChainProfile::Core30DefaultRegtest, false)
-            .unwrap_err();
-        assert!(err.to_string().contains("--allow-unprotected-dev"));
+        // Default (false) wires real licash-contracts reveal guard cleanly.
+        configure_maker_reveal_guard(
+            &wallet,
+            &wallet_path,
+            ChainProfile::Core30DefaultRegtest,
+            false,
+        )
+        .unwrap();
 
-        // True on mainnet is strictly forbidden.
-        let err = configure_maker_reveal_guard(&wallet, ChainProfile::Core30Mainnet, true)
-            .unwrap_err();
+        // ContractHeadroom fails closed to 0 when no live recovery contracts exist in the wallet.
+        let tip = Arc::new(AtomicU32::new(100));
+        let headroom = ContractHeadroom::new(
+            Arc::clone(&wallet),
+            wallet_path.clone(),
+            "https://hub.example".to_string(),
+            tip,
+            1_000_000,
+            150,
+        );
+        let ctx = HeadroomContext {
+            hub_url: "https://hub.example",
+            hub_balance_sat: 0,
+            pending_owed_sat: 0,
+            reserved_unsigned_sat: 0,
+        };
+        assert_eq!(headroom.available_headroom_sat(&ctx), 0);
+
+        // --allow-unprotected-dev on mainnet is strictly forbidden.
+        let err = configure_maker_reveal_guard(
+            &wallet,
+            &wallet_path,
+            ChainProfile::Core30Mainnet,
+            true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("forbidden on mainnet"));
 
-        // True on test network succeeds.
-        configure_maker_reveal_guard(&wallet, ChainProfile::Core30DefaultRegtest, true).unwrap();
+        // --allow-unprotected-dev on test network succeeds.
+        configure_maker_reveal_guard(
+            &wallet,
+            &wallet_path,
+            ChainProfile::Core30DefaultRegtest,
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn derive_internal_descriptor_and_bdk_backend_validation() {
+        let (ext, expected_int) = BdkWallet::generate_descriptors(bitcoin::Network::Regtest).unwrap();
+        assert_eq!(derive_internal_descriptor(&ext).unwrap(), expected_int);
+        assert!(derive_internal_descriptor("wpkh(tprv.../84'/1'/0'/*)").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let wallet_path = dir.path().join("maker.sqlite");
+
+        // CoreRpc backend when no BDK descriptor is passed.
+        let core_backend = open_bitcoin_backend(
+            "http://127.0.0.1:18443",
+            bitcoin::Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+            &wallet_path,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!core_backend.is_bdk());
+
+        // Passing --bdk-birthday without --bdk-descriptor fails clearly.
+        assert!(open_bitcoin_backend(
+            "http://127.0.0.1:18443",
+            bitcoin::Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+            &wallet_path,
+            None,
+            None,
+            None,
+            Some(100),
+        )
+        .is_err());
+
+        // BDK backend opens and infers internal descriptor automatically.
+        let bdk_backend = open_bitcoin_backend(
+            "http://127.0.0.1:18443",
+            bitcoin::Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+            &wallet_path,
+            Some(&ext),
+            None,
+            None,
+            Some(10),
+        )
+        .unwrap();
+        assert!(bdk_backend.is_bdk());
+        assert!(default_bdk_store_path(&wallet_path).exists());
     }
 
     #[test]

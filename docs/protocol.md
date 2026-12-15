@@ -17,11 +17,12 @@ For each maker $i$:
 
 Outputs of the CoinJoin transaction `X`:
 - $N$ outputs of value $E$ to each maker's fresh `equal_address`
-- $1$ output of value $E$ to the taker's `equal_address` (or external recipient
-  address in spend-join / PayJoin)
+- $1$ output of value $P$ to the taker's `equal_address` (where $P = E$ in
+  `coin_join` mode, or an arbitrary recipient amount $P \ge 546$ sat in
+  2-party `pay_join` mode)
 - At most $1$ taker residual output of value:
 
-$$C_T = \left(U_T + \sum_{i=1}^{N} \Delta_i\right) - E - M$$
+$$C_T = \left(U_T + \sum_{i=1}^{N} \Delta_i\right) - P - M$$
 
 If $C_T \ge 546$ sat, a single output of $C_T$ is added to `taker.change_address`.
 If $0 \le C_T < 546$ sat, $C_T$ is absorbed into the miner fee and `X` has zero

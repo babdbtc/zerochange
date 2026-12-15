@@ -173,6 +173,19 @@ impl SimChain {
         })
     }
 
+    /// Fund an arbitrary Bitcoin `address` with `amount_sat` via a coinbase transaction in a
+    /// freshly mined block (useful for funding external wallets such as [`crate::BdkWallet`]).
+    pub fn fund_address(&self, address: &Address, amount_sat: u64) -> Result<OutPoint, BtcError> {
+        if amount_sat == 0 {
+            return Err(BtcError::Other("funding amount must be > 0".into()));
+        }
+        let script_pubkey = address.script_pubkey();
+        let mut state = self.state.lock().expect("SimChain lock poisoned");
+        let (_height, block) = mine_single_block(&mut state, Some((script_pubkey, amount_sat)));
+        let coinbase_txid = block.txdata[0].compute_txid();
+        Ok(OutPoint::new(coinbase_txid, 0))
+    }
+
     /// Mine `count` valid regtest blocks, confirming all valid mempool transactions and
     /// discarding any double-spend conflicts.
     pub fn mine(&self, count: u32) -> Vec<(u32, Block)> {

@@ -42,42 +42,51 @@ anti-snooping proof, wire format, and Nostr `kind 38340` offer schema.
 Early working prototype (regtest / test networks). Do not use with mainnet funds.
 
 What works today:
-- Changeless CoinJoin PSBT construction, maker verification, and P2WPKH
-  finalization (`zerochange-proto`)
+- Changeless CoinJoin and arbitrary-amount 2-party PayJoin PSBT construction,
+  maker verification, and P2WPKH finalization (`zerochange-proto`)
 - PoDLE (secp256k1 DLEQ) anti-snooping proofs with SQLite replay persistence
-- Nostr orderbook (`kind 38340`) publishing/discovery and NIP-17 (NIP-44 +
-  NIP-59 gift-wrapped) P2P round sessions with ephemeral per-round taker keys
-  and optional SOCKS5/Tor proxy support
+- Split `ChainSource` + `BitcoinWallet` traits (`zerochange-btc`) with Bitcoin
+  Core JSON-RPC, local BDK P2WPKH descriptor wallet (`BdkWallet`, enabling full
+  Taker PoDLE proofs without `--no-podle`), and in-memory `SimChain` simulator
+- Unified `MakerTransport` / `RoundSession` across Nostr orderbook (`kind 38340`)
+  + NIP-17 (NIP-44 + NIP-59 gift-wrapped) P2P sessions and direct HTTP, with
+  ephemeral per-round taker keys and SOCKS5/Tor proxy support
 - Maker daemon (`zerochange-maker`) serving Nostr NIP-17, HTTP, or both, with
   SQLite-persisted reservations, unsigned reservation TTLs, token-authenticated
-  pre-sign abort, balance-aware headroom tracking, and background `tx-lock`
-  settlement polling
+  pre-sign abort, allowlisted PSBT input signing, `licash-contracts` graph-20+
+  unilateral-exit reveal guard + live `ContractHeadroom` (with `--allow-unprotected-dev`
+  override on test networks), and background `tx-lock` settlement polling
 - Taker CLI (`zerochange-taker`) with Nostr and HTTP offer discovery, concurrent
-  maker signing, automatic conflict-tx abort on post-lock failures, and 2-party
-  PayJoin mode
+  maker fills/signing, automatic conflict-tx abort on post-lock failures, and
+  arbitrary-amount 2-party PayJoin mode (`--mode payjoin --payment-sat`)
 - Full cryptographic integration tests against an in-process `licash-hub`,
-  in-process Nostr `MockRelay`, and P2WPKH simulator (`SimChain`), covering
-  HTTP and Nostr-only happy paths, flaky-maker conflict refunds, taker
-  withholding expiry pay, broadcast-failure conflict refunds, PoDLE replay, TTL
-  expiry, and restart persistence
+  in-process Nostr `MockRelay`, `BdkWallet`, and P2WPKH simulator (`SimChain`),
+  covering HTTP, Nostr-only, BDK + PoDLE, and arbitrary-amount PayJoin happy
+  paths, flaky-maker conflict refunds, taker withholding expiry pay,
+  broadcast-failure conflict refunds, unoffered-input attack rejection,
+  concurrent sign/abort race protection, PoDLE replay, TTL expiry, and restart
+  persistence
 
 What is not built yet:
-- Direct `licash-contracts` wiring in `zerochange-maker` for live graph-20+
-  contract headroom and unilateral-exit guard (currently requires
-  `--allow-unprotected-dev` on test networks)
-- BDK wallet backend (Bitcoin Core descriptor RPC does not export raw keys for
-  taker PoDLE proofs, so Core RPC currently requires `--no-podle` makers)
-- Arbitrary-amount 2-party PayJoin (current PayJoin mode still uses equal
-  outputs)
+- Taker crash-recovery persistence for in-flight `tx-lock`s / pre-signed conflict
+  transactions (required before mainnet use)
+- Esplora / Electrum `ChainSource` implementation (currently BDK syncs via
+  Bitcoin Core JSON-RPC)
+- Multi-UTXO Maker coin selection and dynamic feerate estimation
 
 ## Workspace
 
-- `zerochange-proto` — wire types, PoDLE DLEQ proofs, changeless PSBT
-  builder/verifier, canonical witness-stripped tx serialization
-- `zerochange-btc` — `BitcoinBackend` trait, Bitcoin Core JSON-RPC
-  client, and in-memory P2WPKH regtest simulator (`SimChain`)
-- `zerochange-core` — `MakerService`, `TakerClient`, and end-to-end tests
-- `zerochange-cli` — `zerochange-maker` and `zerochange-taker` binaries
+- `zerochange-proto` — wire types, PoDLE DLEQ proofs, changeless CoinJoin &
+  arbitrary-amount PayJoin PSBT builder/verifier, canonical witness-stripped tx
+  serialization
+- `zerochange-btc` — `ChainSource` + `BitcoinWallet` + `SplitBackend` traits,
+  Bitcoin Core JSON-RPC client, BDK P2WPKH descriptor wallet (`BdkWallet`), and
+  in-memory P2WPKH regtest simulator (`SimChain`)
+- `zerochange-core` — transport-agnostic `MakerService` + SQLite `MakerStore` +
+  `HeadroomProvider`, unified `MakerTransport` (HTTP + Nostr NIP-17),
+  `TakerClient`, and end-to-end tests
+- `zerochange-cli` — `zerochange-maker` and `zerochange-taker` binaries with
+  `licash-contracts` guard/headroom and BDK descriptor wallet wiring
 
 ## Build and test
 
@@ -130,7 +139,15 @@ cargo run --bin zerochange-taker -- coinjoin \
 
 Direct HTTP mode is also supported via `--listen` (maker) and `--makers`
 (taker) for local testing. Pass `--proxy socks5h://127.0.0.1:9050` to route
-both Licash hub HTTP and Nostr relay traffic through Tor.
+Licash hub HTTP, direct HTTP makers, and Nostr relay traffic through Tor.
+
+Pass `--bdk-descriptor 'wpkh(tprv.../84h/1h/0h/0/*)'` (with optional
+`--bdk-change-descriptor`, `--bdk-db`, and `--bdk-birthday`) on either binary
+to use a local BDK P2WPKH descriptor wallet with full Taker PoDLE support.
+
+For an arbitrary-amount 2-party changeless PayJoin (no equal-output
+fingerprint), pass `--mode payjoin --payment-sat <amount> --recipient <addr>`
+with `--equal-sat` set to the Maker's onchain output denomination.
 
 ## License
 

@@ -24,12 +24,14 @@ licash-api = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e82
 licash-hub = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
 licash-wallet = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
 licash-transport = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1" }
+licash-contracts = { git = "https://github.com/lichenbtc-org/licash", rev = "39a683e8271aa8c5ccca91a66bd62d67003eb9c1", default-features = false }
 
 zerochange-proto = { path = "zerochange-proto" }
 zerochange-btc = { path = "zerochange-btc" }
 zerochange-core = { path = "zerochange-core" }
 
 bitcoin = { version = "=0.32.102", default-features = false, features = ["std", "rand-std", "serde"] }
+bdk_wallet = { version = "2.3", features = ["file_store"] }
 k256 = { version = "0.13", features = ["schnorr", "ecdh", "arithmetic"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

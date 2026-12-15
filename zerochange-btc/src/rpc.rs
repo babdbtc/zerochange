@@ -12,7 +12,9 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use bitcoin::block::Header;
 use bitcoin::consensus;
-use bitcoin::{Address, Amount, BlockHash, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::{
+    Address, Amount, Block, BlockHash, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid,
+};
 use licash::chain::Checkpoint;
 use licash::spend::ChainProfile;
 use serde::de::DeserializeOwned;
@@ -362,6 +364,15 @@ impl CoreRpcBackend {
     pub async fn get_block_header(&self, hash: &BlockHash) -> Result<Header, BtcError> {
         let raw_hex: String = self
             .call("getblockheader", json!([hash.to_string(), false]))
+            .await?;
+        let raw = hex::decode(&raw_hex)?;
+        consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))
+    }
+
+    /// Call `getblock <hash> 0` and decode the raw Bitcoin [`Block`].
+    pub async fn get_block(&self, hash: &BlockHash) -> Result<Block, BtcError> {
+        let raw_hex: String = self
+            .call("getblock", json!([hash.to_string(), 0]))
             .await?;
         let raw = hex::decode(&raw_hex)?;
         consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))

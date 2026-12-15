@@ -15,10 +15,9 @@ use licash_api::Settled;
 use licash_wallet::LockState;
 use nostr::prelude::{PublicKey, ToBech32};
 use serde::Serialize;
-use zerochange_btc::CoreRpcBackend;
 use zerochange_cli::{
-    init_tracing, open_licash_wallet, open_licash_wallet_offline, parse_network, parse_public_key,
-    parse_socks5_addr, wire_chain_checkpoints,
+    init_tracing, open_bitcoin_backend, open_licash_wallet, open_licash_wallet_offline,
+    parse_network, parse_public_key, parse_socks5_addr, wire_chain_checkpoints,
 };
 use zerochange_core::{
     build_nostr_client, CoinJoinOutcome, HttpTransport, MakerTransport, NostrTransport,
@@ -44,7 +43,7 @@ enum TakerCommand {
     Offers(OffersArgs),
 
     /// Execute a changeless CoinJoin (or PayJoin) round with one or more Makers.
-    Coinjoin(CoinjoinArgs),
+    Coinjoin(Box<CoinjoinArgs>),
 
     /// Print LiCash wallet hub balances, active locks, and owed tx-locks.
     Status(StatusArgs),
@@ -135,6 +134,23 @@ struct CoinjoinArgs {
     #[arg(long, env = "ZEROCHANGE_RPC_URL")]
     rpc_url: String,
 
+    /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
+    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url`).
+    #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
+    bdk_descriptor: Option<String>,
+
+    /// Optional BDK P2WPKH internal (change) descriptor; inferred from `--bdk-descriptor` if omitted.
+    #[arg(long, env = "ZEROCHANGE_BDK_CHANGE_DESCRIPTOR")]
+    bdk_change_descriptor: Option<String>,
+
+    /// Optional path to the BDK wallet persistence store (defaults to `<wallet>.bdk.store`).
+    #[arg(long)]
+    bdk_db: Option<PathBuf>,
+
+    /// Optional starting block height when syncing a fresh BDK wallet from `--rpc-url`.
+    #[arg(long)]
+    bdk_birthday: Option<u32>,
+
     /// Bitcoin / LiCash network: regtest, mutinynet, signet, or bitcoin (mainnet).
     #[arg(long, default_value = "mutinynet")]
     network: String,
@@ -143,9 +159,13 @@ struct CoinjoinArgs {
     #[arg(long)]
     proxy: Option<String>,
 
-    /// Equal output denomination in satoshis.
+    /// Equal output denomination in satoshis (or LP output denomination in PayJoin mode).
     #[arg(long)]
     equal_sat: u64,
+
+    /// Optional arbitrary recipient payment amount in satoshis (PayJoin mode only; defaults to `--equal-sat`).
+    #[arg(long)]
+    payment_sat: Option<u64>,
 
     /// Target Bitcoin miner fee in satoshis for the CoinJoin transaction.
     #[arg(long, default_value_t = 2_000)]
@@ -431,7 +451,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         TakerCommand::Offers(args) => run_offers(args).await,
-        TakerCommand::Coinjoin(args) => run_coinjoin(args).await,
+        TakerCommand::Coinjoin(args) => run_coinjoin(*args).await,
         TakerCommand::Status(args) => run_status(args).await,
     }
 }
@@ -634,17 +654,31 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
         );
     }
 
-    let btc = Arc::new(
-        CoreRpcBackend::new(&args.rpc_url, btc_network, chain_profile)
-            .context("failed to initialize Bitcoin Core RPC backend")?,
-    );
+    let btc = open_bitcoin_backend(
+        &args.rpc_url,
+        btc_network,
+        chain_profile,
+        &args.wallet,
+        args.bdk_descriptor.as_deref(),
+        args.bdk_change_descriptor.as_deref(),
+        args.bdk_db.as_deref(),
+        args.bdk_birthday,
+    )?;
+    btc.sync().await?;
     let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
+
+    if let Some(p) = args.payment_sat {
+        if args.mode != CliRoundMode::Payjoin && p != args.equal_sat {
+            bail!("--payment-sat differing from --equal-sat requires --mode payjoin");
+        }
+    }
 
     let taker = TakerClient::new(wallet, btc);
     let round_cfg = RoundConfig {
         hub_url: args.hub.clone(),
         mode: args.mode.into(),
         equal_sat: args.equal_sat,
+        payment_sat: args.payment_sat,
         miner_fee_sat: args.miner_fee_sat,
         conflict_fee_sat: args.conflict_fee_sat,
         min_makers: args.min_makers,
@@ -949,6 +983,8 @@ mod tests {
             "http://user:pass@127.0.0.1:18443/wallet/taker",
             "--equal-sat",
             "250000",
+            "--payment-sat",
+            "175000",
             "--makers",
             "http://127.0.0.1:9101,http://127.0.0.1:9102",
             "--mode",
@@ -965,6 +1001,7 @@ mod tests {
                 assert_eq!(args.hub, "https://hub.example");
                 assert_eq!(args.network, "mutinynet");
                 assert_eq!(args.equal_sat, 250_000);
+                assert_eq!(args.payment_sat, Some(175_000));
                 assert_eq!(args.miner_fee_sat, 2_000);
                 assert_eq!(args.conflict_fee_sat, 1_000);
                 assert_eq!(args.min_makers, 1);

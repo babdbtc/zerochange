@@ -35,12 +35,17 @@ pub struct MakerContribution {
     pub fee_sat: u64,
 }
 
-/// Taker inputs, equal (or PayJoin recipient) output address, and residual change address.
+/// Taker inputs, equal (or PayJoin recipient) output address, optional arbitrary PayJoin
+/// recipient amount, and residual change address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TakerContribution {
     pub inputs: Vec<UtxoRef>,
     pub equal_address: Address,
     pub change_address: Address,
+    /// Optional recipient output amount in satoshis for arbitrary-amount [`RoundMode::PayJoin`].
+    /// When `None`, defaults to `equal_sat`. In [`RoundMode::CoinJoin`], must be `None` or
+    /// `Some(equal_sat)`.
+    pub payment_sat: Option<u64>,
 }
 
 /// Result of constructing a changeless CoinJoin (or PayJoin) PSBT ready for LiCash `tx-lock`.
@@ -77,7 +82,7 @@ pub fn build_changeless_coinjoin(
 /// Builds an unsigned changeless CoinJoin (or PayJoin) PSBT with an explicit RNG for
 /// deterministic shuffling in tests.
 pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
-    _mode: RoundMode,
+    mode: RoundMode,
     equal_sat: u64,
     miner_fee_sat: u64,
     taker: &TakerContribution,
@@ -87,6 +92,20 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
     if equal_sat < DUST_LIMIT_SAT {
         return Err(ProtoError::InvalidRound(format!(
             "equal_sat ({equal_sat}) is below dust limit ({DUST_LIMIT_SAT})"
+        )));
+    }
+    let taker_output_sat = match (mode, taker.payment_sat) {
+        (RoundMode::CoinJoin, Some(p)) if p != equal_sat => {
+            return Err(ProtoError::InvalidRound(format!(
+                "payment_sat ({p}) must equal equal_sat ({equal_sat}) in coin_join mode"
+            )));
+        }
+        (_, Some(p)) => p,
+        (_, None) => equal_sat,
+    };
+    if taker_output_sat < DUST_LIMIT_SAT {
+        return Err(ProtoError::InvalidRound(format!(
+            "payment_sat ({taker_output_sat}) is below dust limit ({DUST_LIMIT_SAT})"
         )));
     }
     if makers.is_empty() || makers.len() > MAX_MAKERS_PER_ROUND {
@@ -200,19 +219,19 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
         });
     }
 
-    // Taker (or PayJoin recipient) equal output.
+    // Taker equal output (CoinJoin) or arbitrary-amount recipient output (PayJoin).
     outputs.push(TxOut {
-        value: Amount::from_sat(equal_sat),
+        value: Amount::from_sat(taker_output_sat),
         script_pubkey: taker.equal_address.script_pubkey(),
     });
 
-    // Taker residual change: C_T = (U_T + sum(Delta_i)) - E - M
+    // Taker residual change: C_T = (U_T + sum(Delta_i)) - P - M (where P == E in CoinJoin)
     let available_for_taker = sum_taker_in
         .checked_add(sum_excess)
         .ok_or(ProtoError::ArithmeticOverflow("taker available balance"))?;
-    let required_for_taker = equal_sat
+    let required_for_taker = taker_output_sat
         .checked_add(miner_fee_sat)
-        .ok_or(ProtoError::ArithmeticOverflow("equal_sat + miner_fee_sat"))?;
+        .ok_or(ProtoError::ArithmeticOverflow("taker_output_sat + miner_fee_sat"))?;
 
     if available_for_taker < required_for_taker {
         return Err(ProtoError::InsufficientFunds {
@@ -373,6 +392,12 @@ pub fn verify_maker_psbt(
     if total_equal_outputs < min_equal_outputs {
         return Err(ProtoError::InvalidPsbt(format!(
             "insufficient equal outputs for {mode:?}: found {total_equal_outputs}, required at least {min_equal_outputs}"
+        )));
+    }
+    if psbt.unsigned_tx.output.len() < 2 {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "transaction must have at least 2 outputs for {mode:?}, found {}",
+            psbt.unsigned_tx.output.len()
         )));
     }
 
@@ -687,6 +712,7 @@ mod tests {
             inputs: vec![make_utxo(0x01, 0, 120_000, &taker_in_key.addr)],
             equal_address: taker_eq_key.addr.clone(),
             change_address: taker_chg_key.addr.clone(),
+            payment_sat: None,
         };
 
         let m1_licash = licash_addr(101);
@@ -817,6 +843,7 @@ mod tests {
             inputs: vec![make_utxo(0x31, 0, 41_545, &taker_in.addr)],
             equal_address: taker_eq.addr.clone(),
             change_address: taker_chg.addr.clone(),
+            payment_sat: None,
         };
         let makers = vec![MakerContribution {
             maker_id: "m1".into(),
@@ -864,6 +891,7 @@ mod tests {
             inputs: vec![make_utxo(0x41, 0, 60_000, &taker_in.addr)],
             equal_address: taker_eq.addr.clone(),
             change_address: taker_chg.addr.clone(),
+            payment_sat: None,
         };
         let maker = MakerContribution {
             maker_id: "m1".into(),
@@ -986,6 +1014,7 @@ mod tests {
             inputs: vec![make_utxo(0x51, 0, 110_000, &taker_in.addr)],
             equal_address: taker_eq.addr.clone(),
             change_address: taker_chg.addr.clone(),
+            payment_sat: None,
         };
         let makers = vec![
             MakerContribution {
@@ -1066,6 +1095,7 @@ mod tests {
             inputs: vec![taker_utxo.clone()],
             equal_address: taker_eq.addr.clone(),
             change_address: taker_chg.addr.clone(),
+            payment_sat: None,
         };
 
         // 0 makers rejected
@@ -1100,6 +1130,7 @@ mod tests {
             inputs: vec![make_utxo(0x70, 0, 40_000, &taker_in.addr)],
             equal_address: taker_eq.addr.clone(),
             change_address: taker_chg.addr.clone(),
+            payment_sat: None,
         };
         let small_maker = MakerContribution {
             maker_id: "m".into(),
@@ -1140,6 +1171,120 @@ mod tests {
 
         // Conflict tx rejects dust output
         assert!(build_conflict_tx(&taker_utxo, &refund_key.addr, 50_000 - 545).is_err());
+    }
+
+    #[test]
+    fn arbitrary_amount_payjoin_has_no_equal_output_fingerprint_and_conserves_value() {
+        let taker_in = test_key(81);
+        let recipient = test_key(82);
+        let taker_chg = test_key(83);
+        let lp_in = test_key(84);
+        let lp_eq = test_key(85);
+
+        let lp_equal_sat = 500_000;
+        let payment_sat = 372_500; // arbitrary merchant amount != lp_equal_sat
+        let miner_fee_sat = 1_500;
+
+        let taker = TakerContribution {
+            inputs: vec![make_utxo(0x81, 0, 400_000, &taker_in.addr)],
+            equal_address: recipient.addr.clone(),
+            change_address: taker_chg.addr.clone(),
+            payment_sat: Some(payment_sat),
+        };
+        let lp = MakerContribution {
+            maker_id: "lp".into(),
+            inputs: vec![make_utxo(0x84, 0, 565_000, &lp_in.addr)],
+            equal_address: lp_eq.addr.clone(),
+            licash_address: licash_addr(85),
+            excess_sat: 65_000,
+            fee_sat: 750,
+        };
+
+        // CoinJoin mode MUST reject mismatched payment_sat.
+        assert!(build_changeless_coinjoin(
+            RoundMode::CoinJoin,
+            lp_equal_sat,
+            miner_fee_sat,
+            &taker,
+            std::slice::from_ref(&lp),
+        )
+        .is_err());
+
+        // PayJoin mode accepts arbitrary payment_sat != lp_equal_sat.
+        let mut rng = StdRng::seed_from_u64(88);
+        let built = build_changeless_coinjoin_with_rng(
+            RoundMode::PayJoin,
+            lp_equal_sat,
+            miner_fee_sat,
+            &taker,
+            std::slice::from_ref(&lp),
+            &mut rng,
+        )
+        .unwrap();
+
+        // Taker change = (400_000 + 65_000) - 372_500 - 1_500 = 91_000
+        assert_eq!(built.taker_change_sat, Some(91_000));
+        assert_eq!(built.psbt.unsigned_tx.output.len(), 3);
+        assert_eq!(
+            built
+                .psbt
+                .unsigned_tx
+                .output
+                .iter()
+                .filter(|o| o.value.to_sat() == payment_sat)
+                .count(),
+            1
+        );
+        assert_eq!(
+            built
+                .psbt
+                .unsigned_tx
+                .output
+                .iter()
+                .filter(|o| o.value.to_sat() == lp_equal_sat)
+                .count(),
+            1
+        );
+        assert_eq!(built.payees, vec![(lp.licash_address, Msat::sats(65_750))]);
+
+        // Maker PSBT verifier accepts PayJoin with arbitrary recipient output.
+        verify_maker_psbt(
+            &built.psbt,
+            RoundMode::PayJoin,
+            lp_equal_sat,
+            &lp.inputs,
+            &lp.equal_address,
+        )
+        .unwrap();
+
+        // Exact 2-in, 2-out changeless PayJoin when taker residual is sub-dust (< 546 sat).
+        let exact_taker = TakerContribution {
+            inputs: vec![make_utxo(0x82, 0, 309_200, &taker_in.addr)],
+            equal_address: recipient.addr.clone(),
+            change_address: taker_chg.addr.clone(),
+            payment_sat: Some(payment_sat),
+        };
+        // Available = 309_200 + 65_000 = 374_200; minus 372_500 - 1_500 = 200 sat absorbed!
+        let built_2in2out = build_changeless_coinjoin_with_rng(
+            RoundMode::PayJoin,
+            lp_equal_sat,
+            miner_fee_sat,
+            &exact_taker,
+            std::slice::from_ref(&lp),
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(built_2in2out.taker_change_sat, None);
+        assert_eq!(built_2in2out.effective_miner_fee_sat, 1_700);
+        assert_eq!(built_2in2out.psbt.unsigned_tx.output.len(), 2);
+        verify_maker_psbt(
+            &built_2in2out.psbt,
+            RoundMode::PayJoin,
+            lp_equal_sat,
+            &lp.inputs,
+            &lp.equal_address,
+        )
+        .unwrap();
     }
 }
 

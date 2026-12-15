@@ -18,6 +18,7 @@ licash.workspace = true
 licash-api.workspace = true
 licash-wallet.workspace = true
 licash-transport.workspace = true
+licash-contracts.workspace = true
 zerochange-proto.workspace = true
 zerochange-btc.workspace = true
 zerochange-core.workspace = true

@@ -1,5 +1,7 @@
-//! Bitcoin backend trait, Bitcoin Core RPC client, and in-memory regtest simulator.
+//! Bitcoin backend traits (`ChainSource`, `BitcoinWallet`, `BitcoinBackend`),
+//! Bitcoin Core RPC client, BDK P2WPKH descriptor wallet, and in-memory regtest simulator.
 
+pub mod bdk;
 pub mod rpc;
 pub mod sim;
 
@@ -10,6 +12,7 @@ use bitcoin::{Address, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, 
 use licash::chain::Checkpoint;
 use serde::{Deserialize, Serialize};
 
+pub use bdk::BdkWallet;
 pub use rpc::{BlockHeaderInfo, CoreRpcBackend};
 pub use sim::{finalize_p2wpkh_psbt, SimChain, SimWallet};
 
