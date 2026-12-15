@@ -4,13 +4,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use licash_wallet::Transport;
+use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use zerochange_btc::BitcoinBackend;
 use zerochange_proto::{
@@ -22,14 +25,63 @@ use crate::maker::{MakerReject, MakerService};
 use crate::transport::{BoxFuture, MakerTransport, PeerOffer, RoundSession};
 use crate::CoreError;
 
-/// Default per-request HTTP timeout for [`HttpTransport`].
+/// Default per-request HTTP timeout for [`HttpTransport`] and [`maker_router`].
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum HTTP request body accepted by [`maker_router`] (512 KiB).
+pub const MAX_MAKER_HTTP_BODY_BYTES: usize = 512 * 1024;
+
+/// Maximum concurrent in-flight HTTP requests served by [`maker_router`].
+pub const MAX_MAKER_HTTP_CONCURRENCY: usize = 64;
+
+/// Maximum HTTP response payload read by [`HttpTransport`] / [`HttpRoundSession`] (2 MiB).
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum HTTP error body snippet retained in [`CoreError::MakerError`].
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+#[derive(Clone)]
+struct ServerLimits {
+    concurrency: Arc<Semaphore>,
+    request_timeout: Duration,
+}
+
+async fn server_guard_middleware(
+    State(limits): State<ServerLimits>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Ok(_permit) = limits.concurrency.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "maker server busy; retry shortly".into(),
+            }),
+        )
+            .into_response();
+    };
+    match tokio::time::timeout(limits.request_timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::REQUEST_TIMEOUT,
+            Json(ErrorBody {
+                error: "request timed out".into(),
+            }),
+        )
+            .into_response(),
+    }
+}
+
 /// Builds an [`axum::Router`] exposing `/v1/offer`, `/v1/fill`, `/v1/sign`, `/v1/abort`,
-/// `/v1/sweep/lock`, and `/v1/sweep/finalize` backed by `service`.
+/// `/v1/sweep/lock`, and `/v1/sweep/finalize` backed by `service`, hardened with body-size,
+/// concurrency, and request-timeout limits.
 pub fn maker_router<T: Transport + 'static, B: BitcoinBackend + 'static>(
     service: Arc<MakerService<T, B>>,
 ) -> Router {
+    let limits = ServerLimits {
+        concurrency: Arc::new(Semaphore::new(MAX_MAKER_HTTP_CONCURRENCY)),
+        request_timeout: DEFAULT_HTTP_TIMEOUT,
+    };
     Router::new()
         .route("/v1/offer", get(handle_offer::<T, B>))
         .route("/v1/fill", post(handle_fill::<T, B>))
@@ -37,6 +89,11 @@ pub fn maker_router<T: Transport + 'static, B: BitcoinBackend + 'static>(
         .route("/v1/abort", post(handle_abort::<T, B>))
         .route("/v1/sweep/lock", post(handle_sweep_lock::<T, B>))
         .route("/v1/sweep/finalize", post(handle_sweep_finalize::<T, B>))
+        .layer(DefaultBodyLimit::max(MAX_MAKER_HTTP_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            limits,
+            server_guard_middleware,
+        ))
         .with_state(service)
 }
 
@@ -63,7 +120,13 @@ impl From<MakerReject> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.status, Json(ErrorBody { error: self.message })).into_response()
+        (
+            self.status,
+            Json(ErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
     }
 }
 
@@ -127,6 +190,29 @@ async fn handle_sweep_finalize<T: Transport + 'static, B: BitcoinBackend + 'stat
         .map_err(ApiError::from)
 }
 
+async fn read_capped_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CoreError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(CoreError::Validation(format!(
+                "HTTP response body ({len} bytes) exceeds limit ({max_bytes} bytes)"
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(CoreError::Validation(format!(
+                "HTTP response body exceeded limit ({max_bytes} bytes)"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 /// Direct HTTP [`MakerTransport`] querying a static list of Maker base URLs.
 #[derive(Clone, Debug)]
 pub struct HttpTransport {
@@ -146,15 +232,18 @@ impl HttpTransport {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10).min(timeout))
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
         if let Some(proxy_url) = proxy {
             let trimmed = proxy_url.trim();
             if !trimmed.is_empty() {
-                builder = builder.proxy(reqwest::Proxy::all(trimmed)?);
+                let proxy_cfg = reqwest::Proxy::all(trimmed)
+                    .map_err(|_| CoreError::Validation("invalid HTTP/SOCKS proxy URL".into()))?;
+                builder = builder.proxy(proxy_cfg);
             }
         }
-        let client = builder.build()?;
+        let client = builder.build().map_err(reqwest::Error::without_url)?;
         let normalized = maker_urls
             .into_iter()
             .map(|u| u.trim().trim_end_matches('/').to_string())
@@ -179,6 +268,46 @@ pub struct HttpRoundSession {
     client: reqwest::Client,
 }
 
+impl HttpRoundSession {
+    fn post_json<Req, Resp>(
+        &self,
+        peer: &str,
+        path: &'static str,
+        req: &Req,
+    ) -> BoxFuture<'_, Result<Resp, CoreError>>
+    where
+        Req: Serialize + Clone + Send + Sync + 'static,
+        Resp: DeserializeOwned + Send + 'static,
+    {
+        let client = self.client.clone();
+        let peer = peer.to_string();
+        let req = req.clone();
+        Box::pin(async move {
+            let endpoint = format!("{}{path}", peer.trim_end_matches('/'));
+            let resp = client
+                .post(&endpoint)
+                .json(&req)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = read_capped_bytes(resp, MAX_ERROR_BODY_BYTES)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+                    .unwrap_or_default();
+                return Err(CoreError::MakerError {
+                    url: peer,
+                    status: Some(status.as_u16()),
+                    message: body,
+                });
+            }
+            let bytes = read_capped_bytes(resp, MAX_HTTP_RESPONSE_BYTES).await?;
+            Ok(serde_json::from_slice::<Resp>(&bytes)?)
+        })
+    }
+}
+
 impl MakerTransport for HttpTransport {
     type Peer = String;
     type Session = HttpRoundSession;
@@ -201,10 +330,16 @@ impl MakerTransport for HttpTransport {
                     let endpoint = format!("{base}/v1/offer");
                     let offer = match client.get(&endpoint).send().await {
                         Ok(resp) if resp.status().is_success() => {
-                            match resp.json::<MakerOffer>().await {
-                                Ok(offer) => Some(offer),
+                            match read_capped_bytes(resp, 64 * 1024).await {
+                                Ok(bytes) => match serde_json::from_slice::<MakerOffer>(&bytes) {
+                                    Ok(offer) => Some(offer),
+                                    Err(err) => {
+                                        tracing::warn!(url = %base, %err, "failed to parse maker offer JSON");
+                                        None
+                                    }
+                                },
                                 Err(err) => {
-                                    tracing::warn!(url = %base, %err, "failed to parse maker offer JSON");
+                                    tracing::warn!(url = %base, %err, "maker offer response exceeded size limit");
                                     None
                                 }
                             }
@@ -214,6 +349,7 @@ impl MakerTransport for HttpTransport {
                             None
                         }
                         Err(err) => {
+                            let err = err.without_url();
                             tracing::warn!(url = %base, %err, "failed to fetch maker offer");
                             None
                         }
@@ -264,23 +400,7 @@ impl RoundSession for HttpRoundSession {
         peer: &String,
         req: &FillRequest,
     ) -> BoxFuture<'_, Result<MakerFillResponse, CoreError>> {
-        let client = self.client.clone();
-        let peer = peer.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let endpoint = format!("{}/v1/fill", peer.trim_end_matches('/'));
-            let resp = client.post(&endpoint).json(&req).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::MakerError {
-                    url: peer,
-                    status: Some(status.as_u16()),
-                    message: body,
-                });
-            }
-            Ok(resp.json::<MakerFillResponse>().await?)
-        })
+        self.post_json(peer, "/v1/fill", req)
     }
 
     fn sign(
@@ -288,23 +408,7 @@ impl RoundSession for HttpRoundSession {
         peer: &String,
         req: &SignRequest,
     ) -> BoxFuture<'_, Result<SignResponse, CoreError>> {
-        let client = self.client.clone();
-        let peer = peer.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let endpoint = format!("{}/v1/sign", peer.trim_end_matches('/'));
-            let resp = client.post(&endpoint).json(&req).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::MakerError {
-                    url: peer,
-                    status: Some(status.as_u16()),
-                    message: body,
-                });
-            }
-            Ok(resp.json::<SignResponse>().await?)
-        })
+        self.post_json(peer, "/v1/sign", req)
     }
 
     fn abort(
@@ -312,23 +416,7 @@ impl RoundSession for HttpRoundSession {
         peer: &String,
         req: &AbortRequest,
     ) -> BoxFuture<'_, Result<AbortResponse, CoreError>> {
-        let client = self.client.clone();
-        let peer = peer.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let endpoint = format!("{}/v1/abort", peer.trim_end_matches('/'));
-            let resp = client.post(&endpoint).json(&req).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::MakerError {
-                    url: peer,
-                    status: Some(status.as_u16()),
-                    message: body,
-                });
-            }
-            Ok(resp.json::<AbortResponse>().await?)
-        })
+        self.post_json(peer, "/v1/abort", req)
     }
 
     fn sweep_lock(
@@ -336,23 +424,7 @@ impl RoundSession for HttpRoundSession {
         peer: &String,
         req: &SweepLockRequest,
     ) -> BoxFuture<'_, Result<SweepLockResponse, CoreError>> {
-        let client = self.client.clone();
-        let peer = peer.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let endpoint = format!("{}/v1/sweep/lock", peer.trim_end_matches('/'));
-            let resp = client.post(&endpoint).json(&req).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::MakerError {
-                    url: peer,
-                    status: Some(status.as_u16()),
-                    message: body,
-                });
-            }
-            Ok(resp.json::<SweepLockResponse>().await?)
-        })
+        self.post_json(peer, "/v1/sweep/lock", req)
     }
 
     fn sweep_finalize(
@@ -360,23 +432,7 @@ impl RoundSession for HttpRoundSession {
         peer: &String,
         req: &SweepFinalizeRequest,
     ) -> BoxFuture<'_, Result<SweepFinalizeResponse, CoreError>> {
-        let client = self.client.clone();
-        let peer = peer.clone();
-        let req = req.clone();
-        Box::pin(async move {
-            let endpoint = format!("{}/v1/sweep/finalize", peer.trim_end_matches('/'));
-            let resp = client.post(&endpoint).json(&req).send().await?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(CoreError::MakerError {
-                    url: peer,
-                    status: Some(status.as_u16()),
-                    message: body,
-                });
-            }
-            Ok(resp.json::<SweepFinalizeResponse>().await?)
-        })
+        self.post_json(peer, "/v1/sweep/finalize", req)
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {

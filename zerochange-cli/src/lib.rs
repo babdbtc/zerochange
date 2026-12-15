@@ -1,13 +1,15 @@
 //! Shared helpers for `zerochange-maker` and `zerochange-taker` CLIs.
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context};
+use clap::Args;
 use licash::spend::ChainProfile;
 use licash_api::FEATURE_TX_LOCKS;
 use licash_transport::Http;
@@ -16,9 +18,206 @@ use nostr::prelude::{Keys, PublicKey};
 use tracing_subscriber::EnvFilter;
 use zerochange_btc::{
     BdkWallet, BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, CoreRpcBackend,
-    EsploraBackend, WalletUtxo,
+    EsploraBackend, WalletUtxo, Zeroizing,
 };
 use zerochange_core::{HeadroomContext, HeadroomProvider, StaticCapHeadroom};
+
+/// Shared CLI flags for selecting a Bitcoin [`ChainSource`] (`--rpc-url` or `--esplora-url`).
+#[derive(Clone, Args)]
+pub struct ChainSourceArgs {
+    /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/name).
+    #[arg(long, env = "ZEROCHANGE_RPC_URL")]
+    pub rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL (e.g. https://mutinynet.com/api).
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    pub esplora_url: Option<String>,
+}
+
+impl fmt::Debug for ChainSourceArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChainSourceArgs")
+            .field("has_rpc_url", &self.rpc_url.is_some())
+            .field("has_esplora_url", &self.esplora_url.is_some())
+            .finish()
+    }
+}
+
+impl ChainSourceArgs {
+    /// Validates that exactly one of `--rpc-url` or `--esplora-url` is provided.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let has_rpc = self
+            .rpc_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_esplora = self
+            .esplora_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        match (has_rpc, has_esplora) {
+            (true, true) => {
+                bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
+            }
+            (false, false) => {
+                bail!("specify either --rpc-url or --esplora-url");
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Zeroizes sensitive credential URLs in place after backend construction.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some(ref mut s) = self.rpc_url {
+            s.zeroize();
+        }
+        self.rpc_url = None;
+    }
+}
+
+/// Shared CLI flags for selecting a Bitcoin chain source + optional local BDK descriptor wallet.
+#[derive(Clone, Args)]
+pub struct BitcoinBackendArgs {
+    /// Bitcoin Core JSON-RPC URL (e.g. http://user:pass@127.0.0.1:18443/wallet/name).
+    #[arg(long, env = "ZEROCHANGE_RPC_URL")]
+    pub rpc_url: Option<String>,
+
+    /// Esplora HTTP REST API base URL (e.g. https://mutinynet.com/api); requires `--bdk-descriptor`.
+    #[arg(long, env = "ZEROCHANGE_ESPLORA_URL")]
+    pub esplora_url: Option<String>,
+
+    /// Optional BDK P2WPKH external descriptor (`wpkh(xprv.../84'/.../0'/0/*)`) to use a local
+    /// BDK wallet with full PoDLE proof support (synced via `--rpc-url` or `--esplora-url`).
+    #[arg(long, env = "ZEROCHANGE_BDK_DESCRIPTOR")]
+    pub bdk_descriptor: Option<String>,
+
+    /// Optional BDK P2WPKH internal (change) descriptor; inferred from `--bdk-descriptor` if omitted.
+    #[arg(long, env = "ZEROCHANGE_BDK_CHANGE_DESCRIPTOR")]
+    pub bdk_change_descriptor: Option<String>,
+
+    /// Optional path to the BDK wallet persistence store (defaults to `<wallet>.bdk.store`).
+    #[arg(long)]
+    pub bdk_db: Option<PathBuf>,
+
+    /// Optional starting block height when syncing a fresh BDK wallet from `--rpc-url`.
+    #[arg(long)]
+    pub bdk_birthday: Option<u32>,
+}
+
+impl fmt::Debug for BitcoinBackendArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitcoinBackendArgs")
+            .field("has_rpc_url", &self.rpc_url.is_some())
+            .field("has_esplora_url", &self.esplora_url.is_some())
+            .field("has_bdk_descriptor", &self.bdk_descriptor.is_some())
+            .field(
+                "has_bdk_change_descriptor",
+                &self.bdk_change_descriptor.is_some(),
+            )
+            .field("bdk_db", &self.bdk_db)
+            .field("bdk_birthday", &self.bdk_birthday)
+            .finish()
+    }
+}
+
+impl BitcoinBackendArgs {
+    /// Validates chain-source exclusivity and BDK flag dependencies.
+    pub fn validate(&self, allow_missing_chain_source: bool) -> anyhow::Result<()> {
+        let has_rpc = self
+            .rpc_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_esplora = self
+            .esplora_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_bdk = self
+            .bdk_descriptor
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+        match (has_rpc, has_esplora) {
+            (true, true) => {
+                bail!("--rpc-url and --esplora-url are mutually exclusive; specify either --rpc-url or --esplora-url");
+            }
+            (false, false) if !allow_missing_chain_source => {
+                bail!("specify either --rpc-url or --esplora-url");
+            }
+            (false, true) if !has_bdk => {
+                bail!("--esplora-url requires --bdk-descriptor for signing and UTXO management");
+            }
+            _ => {}
+        }
+        if !has_bdk
+            && (self.bdk_change_descriptor.is_some()
+                || self.bdk_db.is_some()
+                || self.bdk_birthday.is_some())
+        {
+            bail!("--bdk-change-descriptor, --bdk-db, and --bdk-birthday require --bdk-descriptor");
+        }
+        Ok(())
+    }
+
+    /// Zeroizes sensitive credential/descriptor strings in place after backend construction.
+    pub fn zeroize_secrets(&mut self) {
+        use zeroize::Zeroize as _;
+        if let Some(ref mut s) = self.rpc_url {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.bdk_descriptor {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.bdk_change_descriptor {
+            s.zeroize();
+        }
+        self.rpc_url = None;
+        self.bdk_descriptor = None;
+        self.bdk_change_descriptor = None;
+    }
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values (never panics on multi-byte UTF-8).
+pub fn truncate_id(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Waits for either `SIGINT` (`Ctrl-C`) or (on Unix) `SIGTERM`, returning a human-readable signal label.
+pub async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if let Err(err) = res {
+                            tracing::warn!(%err, "failed to listen for SIGINT");
+                        }
+                        "SIGINT"
+                    }
+                    _ = sigterm.recv() => "SIGTERM",
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "failed to install SIGTERM handler; falling back to SIGINT");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!(%err, "failed to listen for Ctrl-C");
+        }
+        "SIGINT"
+    }
+}
 
 /// Initialize global `tracing` subscriber writing to `stderr` so `stdout` stays clean
 /// for machine-readable output (`--json`, `--print-nostr-offer`).
@@ -153,7 +352,10 @@ impl CliBitcoinBackend {
                     .sync_from_rpc(rpc, *birthday)
                     .await
                     .context("failed to sync BDK wallet from Bitcoin Core RPC")?;
-                tracing::debug!(bdk_tip_height = height, "synced BDK wallet from Bitcoin Core RPC");
+                tracing::debug!(
+                    bdk_tip_height = height,
+                    "synced BDK wallet from Bitcoin Core RPC"
+                );
             }
             Self::BdkEsplora { esplora, wallet } => {
                 let height = wallet
@@ -212,14 +414,20 @@ impl ChainSource for CliBitcoinBackend {
         }
     }
 
-    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
         match self {
             Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => rpc.checkpoint(height),
             Self::BdkEsplora { esplora, .. } => esplora.checkpoint(height),
         }
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         match self {
             Self::CoreRpc(rpc) | Self::BdkRpc { rpc, .. } => {
                 rpc.estimate_feerate_sat_per_vb(conf_target)
@@ -262,7 +470,7 @@ impl BitcoinWallet for CliBitcoinBackend {
     fn secret_key_for_outpoint(
         &self,
         outpoint: bitcoin::OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.secret_key_for_outpoint(outpoint),
             Self::BdkRpc { wallet, .. } | Self::BdkEsplora { wallet, .. } => {
@@ -325,14 +533,20 @@ impl ChainSource for CliChainSource {
         }
     }
 
-    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.checkpoint(height),
             Self::Esplora(esplora) => esplora.checkpoint(height),
         }
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         match self {
             Self::CoreRpc(rpc) => rpc.estimate_feerate_sat_per_vb(conf_target),
             Self::Esplora(esplora) => esplora.estimate_feerate_sat_per_vb(conf_target),
@@ -377,7 +591,7 @@ impl BitcoinWallet for NoSigningWallet {
     fn secret_key_for_outpoint(
         &self,
         _outpoint: bitcoin::OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
         Box::pin(async {
             Err(BtcError::Signing(
                 "recovery must not require secret keys".into(),
@@ -441,23 +655,50 @@ pub fn derive_internal_descriptor(external: &str) -> anyhow::Result<String> {
     );
 }
 
-/// Opens a [`CliBitcoinBackend`] backed by Bitcoin Core RPC wallet, a local BDK descriptor
-/// wallet synced from Bitcoin Core RPC, or a local BDK descriptor wallet synced from Esplora.
-#[allow(clippy::too_many_arguments)]
-pub fn open_bitcoin_backend(
-    rpc_url: Option<&str>,
-    esplora_url: Option<&str>,
-    proxy: Option<&str>,
+/// Configuration parameters for [`open_bitcoin_backend`].
+pub struct BitcoinBackendConfig<'a> {
+    pub rpc_url: Option<&'a str>,
+    pub esplora_url: Option<&'a str>,
+    pub proxy: Option<&'a str>,
+    pub network: bitcoin::Network,
+    pub profile: ChainProfile,
+    pub wallet_path: &'a Path,
+    pub bdk_descriptor: Option<&'a str>,
+    pub bdk_change_descriptor: Option<&'a str>,
+    pub bdk_db: Option<&'a Path>,
+    pub bdk_birthday: Option<u32>,
+}
+
+fn open_bdk_wallet_for_cli(
     network: bitcoin::Network,
-    profile: ChainProfile,
     wallet_path: &Path,
-    bdk_descriptor: Option<&str>,
+    ext_desc: &str,
     bdk_change_descriptor: Option<&str>,
     bdk_db: Option<&Path>,
-    bdk_birthday: Option<u32>,
+) -> anyhow::Result<BdkWallet> {
+    let int_desc = Zeroizing::new(
+        match bdk_change_descriptor
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(explicit) => explicit.to_string(),
+            None => derive_internal_descriptor(ext_desc)?,
+        },
+    );
+    let store_path = bdk_db
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_bdk_store_path(wallet_path));
+    BdkWallet::open(network, ext_desc, int_desc.as_str(), Some(&store_path))
+        .context("failed to initialize BDK P2WPKH descriptor wallet")
+}
+
+/// Opens a [`CliBitcoinBackend`] backed by Bitcoin Core RPC wallet, a local BDK descriptor
+/// wallet synced from Bitcoin Core RPC, or a local BDK descriptor wallet synced from Esplora.
+pub fn open_bitcoin_backend(
+    cfg: BitcoinBackendConfig<'_>,
 ) -> anyhow::Result<Arc<CliBitcoinBackend>> {
-    let rpc_url = rpc_url.map(str::trim).filter(|s| !s.is_empty());
-    let esplora_url = esplora_url.map(str::trim).filter(|s| !s.is_empty());
+    let rpc_url = cfg.rpc_url.map(str::trim).filter(|s| !s.is_empty());
+    let esplora_url = cfg.esplora_url.map(str::trim).filter(|s| !s.is_empty());
 
     match (rpc_url, esplora_url) {
         (Some(_), Some(_)) => {
@@ -467,59 +708,57 @@ pub fn open_bitcoin_backend(
             bail!("specify either --rpc-url or --esplora-url");
         }
         (None, Some(url)) => {
-            let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
+            let Some(ext_desc) = cfg.bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
                 bail!("--esplora-url requires --bdk-descriptor for signing and UTXO management");
             };
-            if let Some(birthday) = bdk_birthday {
+            if let Some(birthday) = cfg.bdk_birthday {
                 tracing::debug!(
                     bdk_birthday = birthday,
                     "--bdk-birthday is only used for Bitcoin Core RPC block scanning and is ignored with --esplora-url"
                 );
             }
             let esplora = Arc::new(
-                EsploraBackend::with_proxy(url, network, profile, proxy)
+                EsploraBackend::with_proxy(url, cfg.network, cfg.profile, cfg.proxy)
                     .context("failed to initialize Esplora backend")?,
             );
-            let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(explicit) => explicit.to_string(),
-                None => derive_internal_descriptor(ext_desc)?,
-            };
-            let store_path = bdk_db
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_bdk_store_path(wallet_path));
-            let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
-                .context("failed to initialize BDK P2WPKH descriptor wallet")?;
+            let wallet = open_bdk_wallet_for_cli(
+                cfg.network,
+                cfg.wallet_path,
+                ext_desc,
+                cfg.bdk_change_descriptor,
+                cfg.bdk_db,
+            )?;
 
             Ok(Arc::new(CliBitcoinBackend::BdkEsplora { esplora, wallet }))
         }
         (Some(url), None) => {
             let rpc = Arc::new(
-                CoreRpcBackend::new(url, network, profile)
+                CoreRpcBackend::new(url, cfg.network, cfg.profile)
                     .context("failed to initialize Bitcoin Core RPC backend")?,
             );
 
-            let Some(ext_desc) = bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
-                if bdk_change_descriptor.is_some() || bdk_db.is_some() || bdk_birthday.is_some() {
+            let Some(ext_desc) = cfg.bdk_descriptor.map(str::trim).filter(|s| !s.is_empty()) else {
+                if cfg.bdk_change_descriptor.is_some()
+                    || cfg.bdk_db.is_some()
+                    || cfg.bdk_birthday.is_some()
+                {
                     bail!("--bdk-change-descriptor, --bdk-db, and --bdk-birthday require --bdk-descriptor");
                 }
                 return Ok(Arc::new(CliBitcoinBackend::CoreRpc(rpc)));
             };
 
-            let int_desc = match bdk_change_descriptor.map(str::trim).filter(|s| !s.is_empty()) {
-                Some(explicit) => explicit.to_string(),
-                None => derive_internal_descriptor(ext_desc)?,
-            };
-            let store_path = bdk_db
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| default_bdk_store_path(wallet_path));
-
-            let wallet = BdkWallet::open(network, ext_desc, &int_desc, Some(&store_path))
-                .context("failed to initialize BDK P2WPKH descriptor wallet")?;
+            let wallet = open_bdk_wallet_for_cli(
+                cfg.network,
+                cfg.wallet_path,
+                ext_desc,
+                cfg.bdk_change_descriptor,
+                cfg.bdk_db,
+            )?;
 
             Ok(Arc::new(CliBitcoinBackend::BdkRpc {
                 rpc,
                 wallet,
-                birthday: bdk_birthday,
+                birthday: cfg.bdk_birthday,
             }))
         }
     }
@@ -602,9 +841,10 @@ pub fn configure_maker_reveal_guard<T: Transport>(
 /// [`HeadroomProvider`] backed by live `licash-contracts` recovery contracts in a wallet file.
 ///
 /// Computes remaining protected ecash capacity across live contracts for `hub_url` whose
-/// `assert_height` extends past `tip + min_remaining_blocks`, subtracts unsigned in-flight
-/// Maker reservations, and clamps to `max_ecash_change_sat`. Fails closed to `0` on any error
-/// or when no eligible live contract exists.
+/// `assert_height` extends past `tip + min_remaining_blocks`, caches the raw contract capacity
+/// atomically (refreshed via [`Self::refresh_async`] off the Tokio worker pool), subtracts
+/// unsigned in-flight Maker reservations, and clamps to `max_ecash_change_sat`. Fails closed to
+/// `0` on any error or when no eligible live contract exists.
 pub struct ContractHeadroom<T: Transport + 'static> {
     wallet: Arc<Wallet<T>>,
     wallet_path: PathBuf,
@@ -612,6 +852,7 @@ pub struct ContractHeadroom<T: Transport + 'static> {
     tip: Arc<AtomicU32>,
     max_ecash_change_sat: u64,
     min_remaining_blocks: u32,
+    cached_contract_remaining: Arc<AtomicU64>,
 }
 
 impl<T: Transport + 'static> ContractHeadroom<T> {
@@ -623,13 +864,110 @@ impl<T: Transport + 'static> ContractHeadroom<T> {
         max_ecash_change_sat: u64,
         min_remaining_blocks: u32,
     ) -> Self {
-        Self {
+        let this = Self {
             wallet,
             wallet_path,
             hub_url,
             tip,
             max_ecash_change_sat,
             min_remaining_blocks,
+            cached_contract_remaining: Arc::new(AtomicU64::new(0)),
+        };
+        this.refresh_sync();
+        this
+    }
+
+    fn compute_contract_remaining(
+        wallet: &Wallet<T>,
+        wallet_path: &Path,
+        hub_url: &str,
+        tip: u32,
+        min_remaining_blocks: u32,
+    ) -> u64 {
+        if tip == 0 {
+            return 0;
+        }
+        let contracts = match licash_contracts::holder::list(wallet_path) {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    wallet = %wallet_path.display(),
+                    %err,
+                    "failed to list licash-contracts; failing headroom closed to 0"
+                );
+                return 0;
+            }
+        };
+        let covered = match licash_contracts::holder::coverage(wallet, wallet_path, &contracts, tip)
+        {
+            Ok(map) => map,
+            Err(err) => {
+                tracing::warn!(
+                    wallet = %wallet_path.display(),
+                    %err,
+                    "failed to compute licash-contracts coverage; failing headroom closed to 0"
+                );
+                return 0;
+            }
+        };
+
+        let target_hub = hub_url.trim_end_matches('/');
+        let min_assert_height = tip.saturating_add(min_remaining_blocks);
+
+        contracts
+            .iter()
+            .filter(|c| c.hub.trim_end_matches('/') == target_hub)
+            .filter(|c| c.live(tip) && c.assert_height > min_assert_height)
+            .fold(0u64, |acc, c| {
+                let used = covered.get(&c.id).copied().unwrap_or(0);
+                let free = u64::from(c.cap).saturating_sub(used);
+                acc.saturating_add(free)
+            })
+    }
+
+    /// Synchronously refreshes the cached `licash-contracts` remaining headroom snapshot.
+    pub fn refresh_sync(&self) -> u64 {
+        let tip = self.tip.load(Ordering::Relaxed);
+        let remaining = Self::compute_contract_remaining(
+            &self.wallet,
+            &self.wallet_path,
+            &self.hub_url,
+            tip,
+            self.min_remaining_blocks,
+        );
+        self.cached_contract_remaining
+            .store(remaining, Ordering::Release);
+        remaining
+    }
+
+    /// Asynchronously refreshes the cached `licash-contracts` remaining headroom snapshot on a
+    /// Tokio blocking thread so HTTP handlers (`GET /v1/offer`) never block async worker threads.
+    pub async fn refresh_async(&self) -> u64 {
+        let wallet = Arc::clone(&self.wallet);
+        let wallet_path = self.wallet_path.clone();
+        let hub_url = self.hub_url.clone();
+        let tip = self.tip.load(Ordering::Relaxed);
+        let min_remaining_blocks = self.min_remaining_blocks;
+        let cache = Arc::clone(&self.cached_contract_remaining);
+        match tokio::task::spawn_blocking(move || {
+            let remaining = Self::compute_contract_remaining(
+                &wallet,
+                &wallet_path,
+                &hub_url,
+                tip,
+                min_remaining_blocks,
+            );
+            cache.store(remaining, Ordering::Release);
+            remaining
+        })
+        .await
+        {
+            Ok(remaining) => remaining,
+            Err(err) => {
+                tracing::warn!(%err, "contract headroom refresh task failed; failing closed to 0");
+                self.cached_contract_remaining.store(0, Ordering::Release);
+                0
+            }
         }
     }
 }
@@ -638,57 +976,10 @@ impl<T: Transport + 'static> HeadroomProvider for ContractHeadroom<T> {
     fn available_headroom_sat(&self, ctx: &HeadroomContext<'_>) -> u64 {
         let static_cap =
             StaticCapHeadroom::new(self.max_ecash_change_sat).available_headroom_sat(ctx);
-        if static_cap == 0 {
+        if static_cap == 0 || self.tip.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-
-        let tip = self.tip.load(Ordering::Relaxed);
-        if tip == 0 {
-            return 0;
-        }
-
-        let contracts = match licash_contracts::holder::list(&self.wallet_path) {
-            Ok(list) => list,
-            Err(err) => {
-                tracing::warn!(
-                    wallet = %self.wallet_path.display(),
-                    %err,
-                    "failed to list licash-contracts; failing headroom closed to 0"
-                );
-                return 0;
-            }
-        };
-
-        let covered = match licash_contracts::holder::coverage(
-            &self.wallet,
-            &self.wallet_path,
-            &contracts,
-            tip,
-        ) {
-            Ok(map) => map,
-            Err(err) => {
-                tracing::warn!(
-                    wallet = %self.wallet_path.display(),
-                    %err,
-                    "failed to compute licash-contracts coverage; failing headroom closed to 0"
-                );
-                return 0;
-            }
-        };
-
-        let target_hub = self.hub_url.trim_end_matches('/');
-        let min_assert_height = tip.saturating_add(self.min_remaining_blocks);
-
-        let contract_remaining: u64 = contracts
-            .iter()
-            .filter(|c| c.hub.trim_end_matches('/') == target_hub)
-            .filter(|c| c.live(tip) && c.assert_height > min_assert_height)
-            .fold(0u64, |acc, c| {
-                let used = covered.get(&c.id).copied().unwrap_or(0);
-                let free = u64::from(c.cap).saturating_sub(used);
-                acc.saturating_add(free)
-            });
-
+        let contract_remaining = self.cached_contract_remaining.load(Ordering::Acquire);
         contract_remaining
             .saturating_sub(ctx.reserved_unsigned_sat)
             .min(static_cap)
@@ -713,9 +1004,9 @@ pub fn parse_socks5_addr(raw: &str) -> anyhow::Result<SocketAddr> {
         trimmed
     };
     let addr_str = without_scheme.trim_end_matches('/');
-    addr_str.parse::<SocketAddr>().with_context(|| {
-        format!(
-            "invalid SOCKS5 proxy address '{raw}': expected <ip>:<port>, socks5://<ip>:<port>, or socks5h://<ip>:<port>"
+    addr_str.parse::<SocketAddr>().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid SOCKS5 proxy address: expected <ip>:<port>, socks5://<ip>:<port>, or socks5h://<ip>:<port>"
         )
     })
 }
@@ -744,9 +1035,26 @@ pub fn load_or_create_nostr_keys(
 
     let key_path = default_nostr_key_path(wallet_path);
     if key_path.exists() {
-        let raw = fs::read_to_string(&key_path).with_context(|| {
-            format!("failed to read Nostr secret key file '{}'", key_path.display())
-        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Ok(meta) = fs::metadata(&key_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        mode = format!("{mode:04o}"),
+                        "Nostr secret key file has overly permissive permissions; tighten to 0600"
+                    );
+                }
+            }
+        }
+        let raw = Zeroizing::new(fs::read_to_string(&key_path).with_context(|| {
+            format!(
+                "failed to read Nostr secret key file '{}'",
+                key_path.display()
+            )
+        })?);
         return Keys::parse(raw.trim()).with_context(|| {
             format!(
                 "invalid Nostr secret key in '{}': expected 64-char hex or nsec1...",
@@ -756,7 +1064,7 @@ pub fn load_or_create_nostr_keys(
     }
 
     let keys = Keys::generate();
-    let secret_hex = keys.secret_key().to_secret_hex();
+    let secret_hex = Zeroizing::new(keys.secret_key().to_secret_hex());
 
     let mut open_opts = fs::OpenOptions::new();
     open_opts.write(true).create_new(true);
@@ -772,28 +1080,37 @@ pub fn load_or_create_nostr_keys(
             key_path.display()
         )
     })?;
-    writeln!(file, "{secret_hex}").with_context(|| {
-        format!(
-            "failed to write Nostr secret key file '{}'",
-            key_path.display()
-        )
-    })?;
-    file.sync_all().with_context(|| {
-        format!(
-            "failed to flush Nostr secret key file '{}'",
-            key_path.display()
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).with_context(|| {
+    let write_res = (|| -> anyhow::Result<()> {
+        writeln!(file, "{}", secret_hex.as_str()).with_context(|| {
             format!(
-                "failed to set 0600 permissions on Nostr secret key file '{}'",
+                "failed to write Nostr secret key file '{}'",
                 key_path.display()
             )
         })?;
+        file.sync_all().with_context(|| {
+            format!(
+                "failed to flush Nostr secret key file '{}'",
+                key_path.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).with_context(
+                || {
+                    format!(
+                        "failed to set 0600 permissions on Nostr secret key file '{}'",
+                        key_path.display()
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&key_path);
+        return Err(err);
     }
 
     Ok(keys)
@@ -801,8 +1118,9 @@ pub fn load_or_create_nostr_keys(
 
 /// Parse a Nostr [`PublicKey`] from 64-character hex or `npub1...` bech32 encoding.
 pub fn parse_public_key(s: &str) -> anyhow::Result<PublicKey> {
-    PublicKey::parse(s.trim())
-        .with_context(|| format!("invalid Nostr public key '{s}': expected 64-char hex or npub1..."))
+    PublicKey::parse(s.trim()).with_context(|| {
+        format!("invalid Nostr public key '{s}': expected 64-char hex or npub1...")
+    })
 }
 
 #[cfg(test)]
@@ -834,7 +1152,10 @@ mod tests {
         );
         assert_eq!(
             parse_network("regtest").unwrap(),
-            (bitcoin::Network::Regtest, ChainProfile::Core30DefaultRegtest)
+            (
+                bitcoin::Network::Regtest,
+                ChainProfile::Core30DefaultRegtest
+            )
         );
 
         let err = parse_network("testnet3").unwrap_err();
@@ -850,7 +1171,10 @@ mod tests {
         };
         let msg = err.to_string();
         assert!(msg.contains("does not exist"), "unexpected error: {msg}");
-        assert!(msg.contains("licash-wallet init"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("licash-wallet init"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]
@@ -859,8 +1183,13 @@ mod tests {
         let wallet_path = dir.path().join("wallet.sqlite");
         let http = Http::new(None).unwrap();
         let wallet = Arc::new(
-            Wallet::create(&wallet_path, &[9u8; 32], ChainProfile::Core30DefaultRegtest, http)
-                .unwrap(),
+            Wallet::create(
+                &wallet_path,
+                &[9u8; 32],
+                ChainProfile::Core30DefaultRegtest,
+                http,
+            )
+            .unwrap(),
         );
 
         // Default (false) wires real licash-contracts reveal guard cleanly.
@@ -891,22 +1220,14 @@ mod tests {
         assert_eq!(headroom.available_headroom_sat(&ctx), 0);
 
         // --allow-unprotected-dev on mainnet is strictly forbidden for both shared and Maker helpers.
-        let err = configure_maker_reveal_guard(
-            &wallet,
-            &wallet_path,
-            ChainProfile::Core30Mainnet,
-            true,
-        )
-        .unwrap_err();
+        let err =
+            configure_maker_reveal_guard(&wallet, &wallet_path, ChainProfile::Core30Mainnet, true)
+                .unwrap_err();
         assert!(err.to_string().contains("forbidden on mainnet"));
 
-        let err_shared = configure_reveal_guard(
-            &wallet,
-            &wallet_path,
-            ChainProfile::Core30Mainnet,
-            true,
-        )
-        .unwrap_err();
+        let err_shared =
+            configure_reveal_guard(&wallet, &wallet_path, ChainProfile::Core30Mainnet, true)
+                .unwrap_err();
         assert!(err_shared.to_string().contains("forbidden on mainnet"));
 
         // --allow-unprotected-dev on test network succeeds.
@@ -921,7 +1242,8 @@ mod tests {
 
     #[test]
     fn derive_internal_descriptor_and_bdk_backend_validation() {
-        let (ext, expected_int) = BdkWallet::generate_descriptors(bitcoin::Network::Regtest).unwrap();
+        let (ext, expected_int) =
+            BdkWallet::generate_descriptors(bitcoin::Network::Regtest).unwrap();
         assert_eq!(derive_internal_descriptor(&ext).unwrap(), expected_int);
         assert!(derive_internal_descriptor("wpkh(tprv.../84'/1'/0'/*)").is_err());
 
@@ -929,67 +1251,67 @@ mod tests {
         let wallet_path = dir.path().join("maker.sqlite");
 
         // CoreRpc backend when no BDK descriptor is passed.
-        let core_backend = open_bitcoin_backend(
-            Some("http://127.0.0.1:18443"),
-            None,
-            None,
-            bitcoin::Network::Regtest,
-            ChainProfile::Core30DefaultRegtest,
-            &wallet_path,
-            None,
-            None,
-            None,
-            None,
-        )
+        let core_backend = open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: Some("http://127.0.0.1:18443"),
+            esplora_url: None,
+            proxy: None,
+            network: bitcoin::Network::Regtest,
+            profile: ChainProfile::Core30DefaultRegtest,
+            wallet_path: &wallet_path,
+            bdk_descriptor: None,
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: None,
+        })
         .unwrap();
         assert!(!core_backend.is_bdk());
 
         // Passing --bdk-birthday without --bdk-descriptor fails clearly.
-        assert!(open_bitcoin_backend(
-            Some("http://127.0.0.1:18443"),
-            None,
-            None,
-            bitcoin::Network::Regtest,
-            ChainProfile::Core30DefaultRegtest,
-            &wallet_path,
-            None,
-            None,
-            None,
-            Some(100),
-        )
+        assert!(open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: Some("http://127.0.0.1:18443"),
+            esplora_url: None,
+            proxy: None,
+            network: bitcoin::Network::Regtest,
+            profile: ChainProfile::Core30DefaultRegtest,
+            wallet_path: &wallet_path,
+            bdk_descriptor: None,
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: Some(100),
+        })
         .is_err());
 
         // BDK + RPC backend opens and infers internal descriptor automatically.
-        let bdk_backend = open_bitcoin_backend(
-            Some("http://127.0.0.1:18443"),
-            None,
-            None,
-            bitcoin::Network::Regtest,
-            ChainProfile::Core30DefaultRegtest,
-            &wallet_path,
-            Some(&ext),
-            None,
-            None,
-            Some(10),
-        )
+        let bdk_backend = open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: Some("http://127.0.0.1:18443"),
+            esplora_url: None,
+            proxy: None,
+            network: bitcoin::Network::Regtest,
+            profile: ChainProfile::Core30DefaultRegtest,
+            wallet_path: &wallet_path,
+            bdk_descriptor: Some(&ext),
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: Some(10),
+        })
         .unwrap();
         assert!(bdk_backend.is_bdk());
         assert!(matches!(&*bdk_backend, CliBitcoinBackend::BdkRpc { .. }));
         assert!(default_bdk_store_path(&wallet_path).exists());
 
         // Missing both --rpc-url and --esplora-url fails clearly.
-        let err_neither = match open_bitcoin_backend(
-            None,
-            None,
-            None,
-            bitcoin::Network::Regtest,
-            ChainProfile::Core30DefaultRegtest,
-            &wallet_path,
-            Some(&ext),
-            None,
-            None,
-            None,
-        ) {
+        let err_neither = match open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: None,
+            esplora_url: None,
+            proxy: None,
+            network: bitcoin::Network::Regtest,
+            profile: ChainProfile::Core30DefaultRegtest,
+            wallet_path: &wallet_path,
+            bdk_descriptor: Some(&ext),
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: None,
+        }) {
             Ok(_) => panic!("expected missing chain source error"),
             Err(err) => err,
         };
@@ -997,36 +1319,36 @@ mod tests {
         assert!(err_neither.to_string().contains("--esplora-url"));
 
         // Passing both --rpc-url and --esplora-url fails clearly.
-        let err_both = match open_bitcoin_backend(
-            Some("http://127.0.0.1:18443"),
-            Some("https://mutinynet.com/api"),
-            None,
-            bitcoin::Network::Signet,
-            ChainProfile::Mutinynet,
-            &wallet_path,
-            Some(&ext),
-            None,
-            None,
-            None,
-        ) {
+        let err_both = match open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: Some("http://127.0.0.1:18443"),
+            esplora_url: Some("https://mutinynet.com/api"),
+            proxy: None,
+            network: bitcoin::Network::Signet,
+            profile: ChainProfile::Mutinynet,
+            wallet_path: &wallet_path,
+            bdk_descriptor: Some(&ext),
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: None,
+        }) {
             Ok(_) => panic!("expected mutually exclusive chain source error"),
             Err(err) => err,
         };
         assert!(err_both.to_string().contains("mutually exclusive"));
 
         // --esplora-url without --bdk-descriptor fails clearly.
-        let err_esplora_no_bdk = match open_bitcoin_backend(
-            None,
-            Some("https://mutinynet.com/api"),
-            None,
-            bitcoin::Network::Signet,
-            ChainProfile::Mutinynet,
-            &wallet_path,
-            None,
-            None,
-            None,
-            None,
-        ) {
+        let err_esplora_no_bdk = match open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: None,
+            esplora_url: Some("https://mutinynet.com/api"),
+            proxy: None,
+            network: bitcoin::Network::Signet,
+            profile: ChainProfile::Mutinynet,
+            wallet_path: &wallet_path,
+            bdk_descriptor: None,
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: None,
+        }) {
             Ok(_) => panic!("expected --bdk-descriptor requirement error"),
             Err(err) => err,
         };
@@ -1035,18 +1357,18 @@ mod tests {
         // --esplora-url + --bdk-descriptor opens BdkEsplora cleanly (and tolerates --bdk-birthday).
         let esplora_wallet_path = dir.path().join("esplora.sqlite");
         let (signet_ext, _) = BdkWallet::generate_descriptors(bitcoin::Network::Signet).unwrap();
-        let esplora_backend = open_bitcoin_backend(
-            None,
-            Some("https://mutinynet.com/api"),
-            Some("socks5h://127.0.0.1:9050"),
-            bitcoin::Network::Signet,
-            ChainProfile::Mutinynet,
-            &esplora_wallet_path,
-            Some(&signet_ext),
-            None,
-            None,
-            Some(500),
-        )
+        let esplora_backend = open_bitcoin_backend(BitcoinBackendConfig {
+            rpc_url: None,
+            esplora_url: Some("https://mutinynet.com/api"),
+            proxy: Some("socks5h://127.0.0.1:9050"),
+            network: bitcoin::Network::Signet,
+            profile: ChainProfile::Mutinynet,
+            wallet_path: &esplora_wallet_path,
+            bdk_descriptor: Some(&signet_ext),
+            bdk_change_descriptor: None,
+            bdk_db: None,
+            bdk_birthday: Some(500),
+        })
         .unwrap();
         assert!(esplora_backend.is_bdk());
         assert!(matches!(
@@ -1208,7 +1530,10 @@ mod tests {
 
         assert_eq!(parse_public_key(&hex_pk).unwrap(), expected);
         assert_eq!(parse_public_key(&npub_pk).unwrap(), expected);
-        assert_eq!(parse_public_key(&format!("  {npub_pk}\n")).unwrap(), expected);
+        assert_eq!(
+            parse_public_key(&format!("  {npub_pk}\n")).unwrap(),
+            expected
+        );
         assert!(parse_public_key("not-a-pubkey").is_err());
     }
 }

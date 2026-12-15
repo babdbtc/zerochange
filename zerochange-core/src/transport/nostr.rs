@@ -15,8 +15,8 @@ use nostr::prelude::{
 };
 use nostr_sdk::prelude::{Client, ClientNotification, Proxy, RelayLimits, SignerAuthenticator};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 use zerochange_btc::BitcoinBackend;
 use zerochange_proto::{
@@ -36,6 +36,8 @@ const MAX_GIFT_WRAP_BYTES: u32 = 512 * 1024;
 const MAX_SEEN_EVENTS: usize = 8 * 1024;
 const MAX_OFFER_EVENTS: usize = 500;
 const CLOCK_SKEW_TOLERANCE_SECS: u64 = 300;
+const MAX_CONCURRENT_NOSTR_RPCS: usize = 32;
+const NOSTR_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Encrypted NIP-17 RPC request sent from a Taker to a Maker inside a NIP-59 gift wrap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -323,6 +325,10 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> NostrMakerNode<T, B> {
         republish_secs: u64,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), CoreError> {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+
         let started_at = Timestamp::now().as_secs();
         let min_rumor_ts = started_at.saturating_sub(CLOCK_SKEW_TOLERANCE_SECS);
 
@@ -347,9 +353,14 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> NostrMakerNode<T, B> {
         republish_tick.tick().await;
 
         let mut seen = SeenEvents::default();
+        let rpc_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NOSTR_RPCS));
+        let mut in_flight_rpcs: JoinSet<()> = JoinSet::new();
 
         if !*shutdown.borrow() {
             loop {
+                // Reap completed RPC tasks opportunistically so `JoinSet` stays bounded.
+                while in_flight_rpcs.try_join_next().is_some() {}
+
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() {
@@ -377,28 +388,42 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> NostrMakerNode<T, B> {
                         }
                         seen.insert(event.id);
 
-                        let Ok(gift) = UnwrappedGift::from_gift_wrap(&self.keys, &event) else {
-                            continue;
-                        };
-                        if gift.rumor.kind != Kind::PrivateDirectMessage {
-                            continue;
-                        }
-                        if gift.rumor.created_at.as_secs() < min_rumor_ts {
-                            continue;
-                        }
-
-                        let Ok(rpc_req) = serde_json::from_str::<NostrRpcRequest>(&gift.rumor.content) else {
-                            tracing::debug!(
+                        let Ok(permit) = Arc::clone(&rpc_semaphore).try_acquire_owned() else {
+                            tracing::warn!(
                                 maker_id = %self.maker.config().maker_id,
-                                sender = %gift.sender,
-                                "ignoring non-RPC NIP-17 message"
+                                "dropping NIP-17 gift wrap: concurrent RPC limit reached"
                             );
                             continue;
                         };
 
                         let node = Arc::clone(&self);
-                        let sender = gift.sender;
-                        tokio::spawn(async move {
+                        in_flight_rpcs.spawn(async move {
+                            let _permit = permit;
+                            let keys = node.keys.clone();
+                            let unwrap_res = tokio::task::spawn_blocking(move || {
+                                UnwrappedGift::from_gift_wrap(&keys, &event)
+                            })
+                            .await;
+                            let Ok(Ok(gift)) = unwrap_res else {
+                                return;
+                            };
+                            if gift.rumor.kind != Kind::PrivateDirectMessage {
+                                return;
+                            }
+                            if gift.rumor.created_at.as_secs() < min_rumor_ts {
+                                return;
+                            }
+
+                            let Ok(rpc_req) = serde_json::from_str::<NostrRpcRequest>(&gift.rumor.content) else {
+                                tracing::debug!(
+                                    maker_id = %node.maker.config().maker_id,
+                                    sender = %gift.sender,
+                                    "ignoring non-RPC NIP-17 message"
+                                );
+                                return;
+                            };
+
+                            let sender = gift.sender;
                             let rpc_resp = node.dispatch_rpc(rpc_req).await;
                             if let Err(err) = send_gift_wrap(&node.client, &node.keys, sender, &rpc_resp).await {
                                 tracing::warn!(
@@ -416,6 +441,12 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> NostrMakerNode<T, B> {
         }
 
         let _ = self.client.unsubscribe(&sub_id).await;
+        // Drain in-flight RPCs up to a bounded grace timeout before exiting.
+        let _ = tokio::time::timeout(NOSTR_SHUTDOWN_DRAIN_TIMEOUT, async {
+            while in_flight_rpcs.join_next().await.is_some() {}
+        })
+        .await;
+        in_flight_rpcs.abort_all();
         Ok(())
     }
 
@@ -575,9 +606,7 @@ impl NostrRpcSession {
         let sub_id = client
             .subscribe(filter)
             .await
-            .map_err(|e| {
-                CoreError::Nostr(format!("failed to subscribe to taker gift wraps: {e}"))
-            })?
+            .map_err(|e| CoreError::Nostr(format!("failed to subscribe to taker gift wraps: {e}")))?
             .value;
 
         let demux_keys = keys.clone();
@@ -593,7 +622,12 @@ impl NostrRpcSession {
                 }
                 seen.insert(event.id);
 
-                let Ok(gift) = UnwrappedGift::from_gift_wrap(&demux_keys, &event) else {
+                let keys = demux_keys.clone();
+                let unwrap_res = tokio::task::spawn_blocking(move || {
+                    UnwrappedGift::from_gift_wrap(&keys, &event)
+                })
+                .await;
+                let Ok(Ok(gift)) = unwrap_res else {
                     continue;
                 };
                 if gift.rumor.kind != Kind::PrivateDirectMessage {
@@ -606,8 +640,8 @@ impl NostrRpcSession {
                 let key = (gift.sender, resp.req_id().to_string());
                 let tx = demux_pending
                     .lock()
-                    .expect("NostrRpcSession pending lock poisoned")
-                    .remove(&key);
+                    .ok()
+                    .and_then(|mut map| map.remove(&key));
                 if let Some(tx) = tx {
                     let _ = tx.send(resp);
                 }
@@ -628,6 +662,18 @@ impl NostrRpcSession {
         recipient: PublicKey,
         req: NostrRpcRequest,
     ) -> Result<NostrRpcResponse, CoreError> {
+        struct PendingGuard {
+            pending: PendingMap,
+            key: (PublicKey, String),
+        }
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&self.key);
+                }
+            }
+        }
+
         let req_id = req.req_id().to_string();
         let key = (recipient, req_id);
         let (tx, rx) = oneshot::channel();
@@ -636,45 +682,61 @@ impl NostrRpcSession {
             let mut pending = self
                 .pending
                 .lock()
-                .expect("NostrRpcSession pending lock poisoned");
+                .map_err(|_| CoreError::Nostr("NostrRpcSession pending lock poisoned".into()))?;
             pending.insert(key.clone(), tx);
         }
+        let _guard = PendingGuard {
+            pending: Arc::clone(&self.pending),
+            key,
+        };
 
-        if let Err(err) = send_gift_wrap(&self.client, &self.keys, recipient, &req).await {
-            self.pending
-                .lock()
-                .expect("NostrRpcSession pending lock poisoned")
-                .remove(&key);
-            return Err(err);
-        }
+        send_gift_wrap(&self.client, &self.keys, recipient, &req).await?;
 
         match tokio::time::timeout(self.rpc_timeout, rx).await {
             Ok(Ok(resp)) => Ok(resp),
-            Ok(Err(_)) => {
-                self.pending
-                    .lock()
-                    .expect("NostrRpcSession pending lock poisoned")
-                    .remove(&key);
-                Err(CoreError::Nostr(format!(
-                    "Nostr RPC demuxer closed while waiting for {}",
-                    recipient.to_hex()
-                )))
-            }
-            Err(_) => {
-                self.pending
-                    .lock()
-                    .expect("NostrRpcSession pending lock poisoned")
-                    .remove(&key);
-                Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: None,
-                    message: format!(
-                        "NIP-17 RPC timed out after {}s",
-                        self.rpc_timeout.as_secs()
-                    ),
-                })
-            }
+            Ok(Err(_)) => Err(CoreError::Nostr(format!(
+                "Nostr RPC demuxer closed while waiting for {}",
+                recipient.to_hex()
+            ))),
+            Err(_) => Err(CoreError::MakerError {
+                url: recipient.to_hex(),
+                status: None,
+                message: format!("NIP-17 RPC timed out after {}s", self.rpc_timeout.as_secs()),
+            }),
         }
+    }
+
+    fn call_typed<T: Send + 'static>(
+        &self,
+        peer: &PublicKey,
+        label: &'static str,
+        build_req: impl FnOnce(String) -> NostrRpcRequest + Send + 'static,
+        extract: impl FnOnce(NostrRpcResponse) -> Result<T, Box<NostrRpcResponse>> + Send + 'static,
+    ) -> BoxFuture<'_, Result<T, CoreError>> {
+        let recipient = *peer;
+        Box::pin(async move {
+            let req_id = Uuid::new_v4().to_string();
+            let resp = self.call(recipient, build_req(req_id)).await?;
+            match extract(resp) {
+                Ok(val) => Ok(val),
+                Err(boxed) => match *boxed {
+                    NostrRpcResponse::Error {
+                        status, message, ..
+                    } => Err(CoreError::MakerError {
+                        url: recipient.to_hex(),
+                        status: Some(status),
+                        message,
+                    }),
+                    other => Err(CoreError::MakerError {
+                        url: recipient.to_hex(),
+                        status: None,
+                        message: format!(
+                            "unexpected NIP-17 response to {label} request: {other:?}"
+                        ),
+                    }),
+                },
+            }
+        })
     }
 }
 
@@ -686,29 +748,16 @@ impl RoundSession for NostrRpcSession {
         peer: &PublicKey,
         req: &FillRequest,
     ) -> BoxFuture<'_, Result<MakerFillResponse, CoreError>> {
-        let recipient = *peer;
         let request = req.clone();
-        Box::pin(async move {
-            let req_id = Uuid::new_v4().to_string();
-            let resp = self
-                .call(recipient, NostrRpcRequest::Fill { req_id, request })
-                .await?;
-            match resp {
+        self.call_typed(
+            peer,
+            "fill",
+            move |req_id| NostrRpcRequest::Fill { req_id, request },
+            |resp| match resp {
                 NostrRpcResponse::Fill { response, .. } => Ok(response),
-                NostrRpcResponse::Error {
-                    status, message, ..
-                } => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: Some(status),
-                    message,
-                }),
-                other => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: None,
-                    message: format!("unexpected NIP-17 response to fill request: {other:?}"),
-                }),
-            }
-        })
+                other => Err(Box::new(other)),
+            },
+        )
     }
 
     fn sign(
@@ -716,29 +765,16 @@ impl RoundSession for NostrRpcSession {
         peer: &PublicKey,
         req: &SignRequest,
     ) -> BoxFuture<'_, Result<SignResponse, CoreError>> {
-        let recipient = *peer;
         let request = req.clone();
-        Box::pin(async move {
-            let req_id = Uuid::new_v4().to_string();
-            let resp = self
-                .call(recipient, NostrRpcRequest::Sign { req_id, request })
-                .await?;
-            match resp {
+        self.call_typed(
+            peer,
+            "sign",
+            move |req_id| NostrRpcRequest::Sign { req_id, request },
+            |resp| match resp {
                 NostrRpcResponse::Sign { response, .. } => Ok(response),
-                NostrRpcResponse::Error {
-                    status, message, ..
-                } => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: Some(status),
-                    message,
-                }),
-                other => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: None,
-                    message: format!("unexpected NIP-17 response to sign request: {other:?}"),
-                }),
-            }
-        })
+                other => Err(Box::new(other)),
+            },
+        )
     }
 
     fn abort(
@@ -764,29 +800,16 @@ impl RoundSession for NostrRpcSession {
         peer: &PublicKey,
         req: &SweepLockRequest,
     ) -> BoxFuture<'_, Result<SweepLockResponse, CoreError>> {
-        let recipient = *peer;
         let request = req.clone();
-        Box::pin(async move {
-            let req_id = Uuid::new_v4().to_string();
-            let resp = self
-                .call(recipient, NostrRpcRequest::SweepLock { req_id, request })
-                .await?;
-            match resp {
+        self.call_typed(
+            peer,
+            "sweep_lock",
+            move |req_id| NostrRpcRequest::SweepLock { req_id, request },
+            |resp| match resp {
                 NostrRpcResponse::SweepLock { response, .. } => Ok(response),
-                NostrRpcResponse::Error {
-                    status, message, ..
-                } => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: Some(status),
-                    message,
-                }),
-                other => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: None,
-                    message: format!("unexpected NIP-17 response to sweep_lock request: {other:?}"),
-                }),
-            }
-        })
+                other => Err(Box::new(other)),
+            },
+        )
     }
 
     fn sweep_finalize(
@@ -794,42 +817,20 @@ impl RoundSession for NostrRpcSession {
         peer: &PublicKey,
         req: &SweepFinalizeRequest,
     ) -> BoxFuture<'_, Result<SweepFinalizeResponse, CoreError>> {
-        let recipient = *peer;
         let request = req.clone();
-        Box::pin(async move {
-            let req_id = Uuid::new_v4().to_string();
-            let resp = self
-                .call(
-                    recipient,
-                    NostrRpcRequest::SweepFinalize { req_id, request },
-                )
-                .await?;
-            match resp {
+        self.call_typed(
+            peer,
+            "sweep_finalize",
+            move |req_id| NostrRpcRequest::SweepFinalize { req_id, request },
+            |resp| match resp {
                 NostrRpcResponse::SweepFinalize { response, .. } => Ok(response),
-                NostrRpcResponse::Error {
-                    status, message, ..
-                } => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: Some(status),
-                    message,
-                }),
-                other => Err(CoreError::MakerError {
-                    url: recipient.to_hex(),
-                    status: None,
-                    message: format!(
-                        "unexpected NIP-17 response to sweep_finalize request: {other:?}"
-                    ),
-                }),
-            }
-        })
+                other => Err(Box::new(other)),
+            },
+        )
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {
-        let taken = self
-            .lifecycle
-            .lock()
-            .expect("NostrRpcSession lifecycle lock poisoned")
-            .take();
+        let taken = self.lifecycle.lock().ok().and_then(|mut g| g.take());
         Box::pin(async move {
             if let Some((sub_id, handle)) = taken {
                 handle.abort();
@@ -846,11 +847,16 @@ async fn send_gift_wrap<P: Serialize>(
     payload: &P,
 ) -> Result<EventId, CoreError> {
     let payload_json = serde_json::to_string(payload)?;
-    let rumor = EventBuilder::new(Kind::PrivateDirectMessage, payload_json)
-        .finalize_unsigned(sender_keys.public_key());
-    let wrap = GiftWrapBuilder::new(recipient, rumor)
-        .finalize(sender_keys)
-        .map_err(|e| CoreError::Nostr(format!("failed to build NIP-59 gift wrap: {e}")))?;
+    let keys = sender_keys.clone();
+    let wrap = tokio::task::spawn_blocking(move || {
+        let rumor = EventBuilder::new(Kind::PrivateDirectMessage, payload_json)
+            .finalize_unsigned(keys.public_key());
+        GiftWrapBuilder::new(recipient, rumor)
+            .finalize(&keys)
+            .map_err(|e| CoreError::Nostr(format!("failed to build NIP-59 gift wrap: {e}")))
+    })
+    .await
+    .map_err(|e| CoreError::Nostr(format!("NIP-59 gift-wrap task failed: {e}")))??;
 
     let output = client
         .send_event(&wrap)

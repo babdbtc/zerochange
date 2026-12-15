@@ -2,8 +2,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,16 +20,33 @@ use licash::spend::ChainProfile;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
-use crate::{BitcoinWallet, BtcError, ChainSource, ChainTip, WalletUtxo};
+use crate::util::{
+    build_checkpoint_from_headers, error_snippet, percent_decode, read_capped_bytes,
+    sanitize_http_error, validate_hostport,
+};
+use crate::{BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, WalletUtxo};
+
+/// Maximum JSON-RPC response payload accepted from Bitcoin Core (16 MiB, covers full hex blocks).
+const MAX_RPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed components of a Bitcoin Core RPC URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ParsedRpcUrl {
     /// Sanitized HTTP(S) endpoint without credentials (`http://host:port[/path]`).
     pub endpoint: String,
     /// Optional `Authorization: Basic ...` header value.
-    pub auth_header: Option<String>,
+    pub auth_header: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for ParsedRpcUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedRpcUrl")
+            .field("endpoint", &self.endpoint)
+            .field("has_auth", &self.auth_header.is_some())
+            .finish()
+    }
 }
 
 /// Parse an RPC URL of the form `http[s]://[user[:pass]@]host[:port][/wallet/name]`.
@@ -42,9 +57,9 @@ pub(crate) fn parse_rpc_url(raw: &str) -> Result<ParsedRpcUrl, BtcError> {
     } else if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
     } else {
-        return Err(BtcError::InvalidUrl(format!(
-            "URL must start with http:// or https://: {trimmed}"
-        )));
+        return Err(BtcError::InvalidUrl(
+            "RPC URL must start with http:// or https://".into(),
+        ));
     };
 
     if rest.is_empty() {
@@ -68,7 +83,7 @@ pub(crate) fn parse_rpc_url(raw: &str) -> Result<ParsedRpcUrl, BtcError> {
         None => (None, authority),
     };
 
-    validate_hostport(hostport)?;
+    validate_hostport(hostport, "RPC URL")?;
 
     let auth_header = match userinfo {
         Some(info) => {
@@ -76,10 +91,11 @@ pub(crate) fn parse_rpc_url(raw: &str) -> Result<ParsedRpcUrl, BtcError> {
                 Some(idx) => (&info[..idx], &info[idx + 1..]),
                 None => (info, ""),
             };
-            let user = percent_decode(raw_user)?;
-            let pass = percent_decode(raw_pass)?;
-            let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {encoded}"))
+            let user = Zeroizing::new(percent_decode(raw_user, "RPC URL")?);
+            let pass = Zeroizing::new(percent_decode(raw_pass, "RPC URL")?);
+            let combined = Zeroizing::new(format!("{}:{}", *user, *pass));
+            let encoded = Zeroizing::new(BASE64_STANDARD.encode(combined.as_bytes()));
+            Some(Zeroizing::new(format!("Basic {}", *encoded)))
         }
         None => None,
     };
@@ -88,86 +104,6 @@ pub(crate) fn parse_rpc_url(raw: &str) -> Result<ParsedRpcUrl, BtcError> {
         endpoint: format!("{scheme}://{hostport}{path}"),
         auth_header,
     })
-}
-
-fn validate_hostport(hostport: &str) -> Result<(), BtcError> {
-    if hostport.is_empty() {
-        return Err(BtcError::InvalidUrl("missing host in RPC URL".into()));
-    }
-    if hostport.starts_with('[') {
-        // IPv6 literal: [::1] or [::1]:18443
-        let close = hostport
-            .find(']')
-            .ok_or_else(|| BtcError::InvalidUrl("unclosed IPv6 host bracket".into()))?;
-        if close <= 1 {
-            return Err(BtcError::InvalidUrl("empty IPv6 host".into()));
-        }
-        let after = &hostport[close + 1..];
-        if !after.is_empty() {
-            let port_str = after
-                .strip_prefix(':')
-                .ok_or_else(|| BtcError::InvalidUrl(format!("invalid host/port: {hostport}")))?;
-            parse_port(port_str)?;
-        }
-        return Ok(());
-    }
-
-    let (host, port_opt) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (hostport, None),
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err(BtcError::InvalidUrl(format!("invalid host: {hostport}")));
-    }
-    if let Some(port_str) = port_opt {
-        parse_port(port_str)?;
-    }
-    Ok(())
-}
-
-fn parse_port(port_str: &str) -> Result<u16, BtcError> {
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| BtcError::InvalidUrl(format!("invalid port: {port_str}")))?;
-    if port == 0 {
-        return Err(BtcError::InvalidUrl("port cannot be 0".into()));
-    }
-    Ok(port)
-}
-
-fn percent_decode(input: &str) -> Result<String, BtcError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(BtcError::InvalidUrl(
-                    "truncated percent-encoding in RPC URL".into(),
-                ));
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| BtcError::InvalidUrl("invalid UTF-8 in RPC URL credentials".into()))
-}
-
-fn hex_nibble(b: u8) -> Result<u8, BtcError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(BtcError::InvalidUrl(
-            "invalid hex escape in RPC URL credentials".into(),
-        )),
-    }
 }
 
 /// Verbose block header info returned by Bitcoin Core's `getblockheader <hash> true`.
@@ -193,7 +129,7 @@ pub struct BlockHeaderInfo {
 pub struct CoreRpcBackend {
     client: reqwest::Client,
     endpoint: String,
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     network: Network,
     profile: ChainProfile,
     next_id: AtomicU64,
@@ -249,8 +185,6 @@ struct RpcScriptPubKey {
 #[derive(Deserialize)]
 struct RpcWalletProcessPsbt {
     psbt: String,
-    #[allow(dead_code)]
-    complete: bool,
 }
 
 #[derive(Deserialize)]
@@ -288,9 +222,11 @@ impl CoreRpcBackend {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .build()
+            .map_err(sanitize_http_error)?;
 
         Ok(Self {
             client,
@@ -339,12 +275,12 @@ impl CoreRpcBackend {
 
         let mut req = self.client.post(&self.endpoint).json(&body);
         if let Some(auth) = &self.auth_header {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
+            req = req.header(reqwest::header::AUTHORIZATION, auth.as_str());
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(sanitize_http_error)?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
+        let bytes = read_capped_bytes(resp, MAX_RPC_RESPONSE_BYTES).await?;
 
         // Bitcoin Core returns HTTP 500 with a JSON-RPC error payload on RPC failures;
         // attempt to decode the JSON-RPC envelope before falling back to HTTP status.
@@ -365,7 +301,7 @@ impl CoreRpcBackend {
             }
             Err(json_err) => {
                 if !status.is_success() {
-                    let snippet = String::from_utf8_lossy(&bytes);
+                    let snippet = error_snippet(&bytes);
                     return Err(BtcError::Other(format!(
                         "Bitcoin Core RPC `{method}` failed with HTTP {status}: {snippet}"
                     )));
@@ -387,20 +323,33 @@ impl CoreRpcBackend {
             .map_err(|e| BtcError::Other(format!("invalid block hash `{hash_hex}`: {e}")))
     }
 
-    /// Call `getblockheader <hash> false` and decode the raw 80-byte block header.
+    /// Call `getblockheader <hash> false` and decode the raw 80-byte block header,
+    /// verifying `header.block_hash() == *hash`.
     pub async fn get_block_header(&self, hash: &BlockHash) -> Result<Header, BtcError> {
         let raw_hex: String = self
             .call("getblockheader", json!([hash.to_string(), false]))
             .await?;
         let raw = hex::decode(&raw_hex)?;
-        consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))
+        if raw.len() != 80 {
+            return Err(BtcError::Consensus(format!(
+                "expected 80-byte block header for {hash}, got {} bytes",
+                raw.len()
+            )));
+        }
+        let header: Header =
+            consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))?;
+        let computed = header.block_hash();
+        if computed != *hash {
+            return Err(BtcError::Verification(format!(
+                "Bitcoin Core returned header with hash {computed}, expected {hash}"
+            )));
+        }
+        Ok(header)
     }
 
     /// Call `getblock <hash> 0` and decode the raw Bitcoin [`Block`].
     pub async fn get_block(&self, hash: &BlockHash) -> Result<Block, BtcError> {
-        let raw_hex: String = self
-            .call("getblock", json!([hash.to_string(), 0]))
-            .await?;
+        let raw_hex: String = self.call("getblock", json!([hash.to_string(), 0])).await?;
         let raw = hex::decode(&raw_hex)?;
         consensus::deserialize(&raw).map_err(|e| BtcError::Consensus(e.to_string()))
     }
@@ -429,8 +378,9 @@ impl CoreRpcBackend {
             }
             let txid = Txid::from_str(&entry.txid)
                 .map_err(|e| BtcError::Other(format!("invalid txid `{}`: {e}", entry.txid)))?;
-            let amount = Amount::from_btc(entry.amount)
-                .map_err(|e| BtcError::Other(format!("invalid BTC amount {}: {e}", entry.amount)))?;
+            let amount = Amount::from_btc(entry.amount).map_err(|e| {
+                BtcError::Other(format!("invalid BTC amount {}: {e}", entry.amount))
+            })?;
             let script_bytes = hex::decode(&entry.script_pub_key)?;
             out.push(WalletUtxo {
                 outpoint: OutPoint::new(txid, entry.vout),
@@ -484,9 +434,7 @@ impl CoreRpcBackend {
         inputs_to_sign: &[OutPoint],
     ) -> Result<Psbt, BtcError> {
         if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
-            return Err(BtcError::Psbt(
-                "PSBT input metadata length mismatch".into(),
-            ));
+            return Err(BtcError::Psbt("PSBT input metadata length mismatch".into()));
         }
         let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
         for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
@@ -519,7 +467,7 @@ impl CoreRpcBackend {
         }
 
         // Defense-in-depth: refuse to return any PSBT where Bitcoin Core added a signature
-        // to an input outside the explicit `inputs_to_sign` allowlist.
+        // (legacy, SegWit v0, or Taproot) to an input outside the explicit `inputs_to_sign` allowlist.
         for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
             if allowed.contains(&txin.previous_output) {
                 continue;
@@ -529,6 +477,8 @@ impl CoreRpcBackend {
             if after.partial_sigs != before.partial_sigs
                 || after.final_script_witness != before.final_script_witness
                 || after.final_script_sig != before.final_script_sig
+                || after.tap_key_sig != before.tap_key_sig
+                || after.tap_script_sigs != before.tap_script_sigs
             {
                 return Err(BtcError::Signing(format!(
                     "refusing to return signature for unapproved wallet input {}",
@@ -542,9 +492,16 @@ impl CoreRpcBackend {
 
     async fn broadcast_impl(&self, tx: &Transaction) -> Result<Txid, BtcError> {
         let tx_hex = consensus::encode::serialize_hex(tx);
+        let expected_txid = tx.compute_txid();
         let txid_str: String = self.call("sendrawtransaction", json!([tx_hex])).await?;
-        Txid::from_str(&txid_str)
-            .map_err(|e| BtcError::Other(format!("invalid txid `{txid_str}`: {e}")))
+        let returned = Txid::from_str(&txid_str)
+            .map_err(|e| BtcError::Other(format!("invalid txid `{txid_str}`: {e}")))?;
+        if returned != expected_txid {
+            return Err(BtcError::Verification(format!(
+                "Bitcoin Core broadcast returned txid {returned}, expected {expected_txid}"
+            )));
+        }
+        Ok(returned)
     }
 
     async fn checkpoint_impl(&self, height: u32) -> Result<Checkpoint, BtcError> {
@@ -568,7 +525,8 @@ impl CoreRpcBackend {
             }
         }
 
-        let anchor_hash = anchor_hash.expect("range start..=height is non-empty");
+        let anchor_hash = anchor_hash
+            .ok_or_else(|| BtcError::Checkpoint("checkpoint height range was empty".into()))?;
         let info = self.get_block_header_info(&anchor_hash).await?;
         if info.height != height || info.confirmations < 1 {
             return Err(BtcError::Checkpoint(format!(
@@ -591,14 +549,7 @@ impl CoreRpcBackend {
             None => None,
         };
 
-        let anchor = *headers.last().expect("headers is non-empty");
-        let header_bytes: [u8; 80] = consensus::serialize(&anchor)
-            .try_into()
-            .map_err(|_| BtcError::Checkpoint("serialized header is not 80 bytes".into()))?;
-        let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
-
-        Checkpoint::new(self.profile, height, header_bytes, times, period_start)
-            .map_err(|e| BtcError::Checkpoint(format!("checkpoint at height {height}: {e}")))
+        build_checkpoint_from_headers(self.profile, height, &headers, period_start)
     }
 
     async fn estimate_feerate_sat_per_vb_impl(&self, conf_target: u32) -> Result<u64, BtcError> {
@@ -608,7 +559,10 @@ impl CoreRpcBackend {
             .await?;
         let smart_fee = est.feerate.and_then(btc_per_kvb_to_sat_per_vb);
 
-        let mempool_floor = match self.call::<RpcMempoolInfo>("getmempoolinfo", json!([])).await {
+        let mempool_floor = match self
+            .call::<RpcMempoolInfo>("getmempoolinfo", json!([]))
+            .await
+        {
             Ok(mempool) => {
                 let min_fee = mempool.mempoolminfee.and_then(btc_per_kvb_to_sat_per_vb);
                 let relay_fee = mempool.minrelaytxfee.and_then(btc_per_kvb_to_sat_per_vb);
@@ -636,56 +590,44 @@ impl ChainSource for CoreRpcBackend {
         self.network
     }
 
-    fn tip(&self) -> Pin<Box<dyn Future<Output = Result<ChainTip, BtcError>> + Send + '_>> {
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
         Box::pin(self.tip_impl())
     }
 
-    fn get_txout(
-        &self,
-        outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(self.get_txout_with_mempool(outpoint, true))
     }
 
     fn get_confirmed_txout(
         &self,
         outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(self.get_txout_with_mempool(outpoint, false))
     }
 
-    fn broadcast(
-        &self,
-        tx: &Transaction,
-    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+    fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
         let tx = tx.clone();
         Box::pin(async move { self.broadcast_impl(&tx).await })
     }
 
-    fn checkpoint(
-        &self,
-        height: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>> {
         Box::pin(self.checkpoint_impl(height))
     }
 
     fn estimate_feerate_sat_per_vb(
         &self,
         conf_target: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         Box::pin(self.estimate_feerate_sat_per_vb_impl(conf_target))
     }
 }
 
 impl BitcoinWallet for CoreRpcBackend {
-    fn list_unspent(
-        &self,
-        min_conf: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<WalletUtxo>, BtcError>> + Send + '_>> {
+    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
         Box::pin(self.list_unspent_impl(min_conf))
     }
 
-    fn fresh_address(&self) -> Pin<Box<dyn Future<Output = Result<Address, BtcError>> + Send + '_>> {
+    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
         Box::pin(self.fresh_address_impl())
     }
 
@@ -693,7 +635,7 @@ impl BitcoinWallet for CoreRpcBackend {
         &self,
         psbt: &Psbt,
         inputs_to_sign: &[OutPoint],
-    ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Psbt, BtcError>> {
         let psbt = psbt.clone();
         let allowed = inputs_to_sign.to_vec();
         Box::pin(async move { self.sign_psbt_inputs_impl(&psbt, &allowed).await })
@@ -702,7 +644,7 @@ impl BitcoinWallet for CoreRpcBackend {
     fn secret_key_for_outpoint(
         &self,
         _outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<[u8; 32]>, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
         Box::pin(async { Ok(None) })
     }
 }
@@ -719,7 +661,10 @@ mod tests {
         let parsed = parse_rpc_url("http://user:pass@127.0.0.1:18443/wallet/zerochange").unwrap();
         assert_eq!(parsed.endpoint, "http://127.0.0.1:18443/wallet/zerochange");
         let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("user:pass"));
-        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+        assert_eq!(
+            parsed.auth_header.as_deref().map(String::as_str),
+            Some(expected_auth.as_str())
+        );
     }
 
     #[test]
@@ -736,7 +681,10 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.endpoint, "https://node.example.com:8332/wallet/main");
         let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("alice:1:p@ss/word"));
-        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+        assert_eq!(
+            parsed.auth_header.as_deref().map(String::as_str),
+            Some(expected_auth.as_str())
+        );
     }
 
     #[test]
@@ -744,7 +692,10 @@ mod tests {
         let parsed = parse_rpc_url("http://rpcuser@[::1]:18443/wallet/test").unwrap();
         assert_eq!(parsed.endpoint, "http://[::1]:18443/wallet/test");
         let expected_auth = format!("Basic {}", BASE64_STANDARD.encode("rpcuser:"));
-        assert_eq!(parsed.auth_header.as_deref(), Some(expected_auth.as_str()));
+        assert_eq!(
+            parsed.auth_header.as_deref().map(String::as_str),
+            Some(expected_auth.as_str())
+        );
     }
 
     #[test]
@@ -842,7 +793,11 @@ mod tests {
                         serde_json::from_slice(&buf[header_end..header_end + content_len]).unwrap();
                     let (status, resp_json) = handler(&headers_str, &req_json);
                     let resp_body = serde_json::to_vec(&resp_json).unwrap();
-                    let status_text = if status == 200 { "OK" } else { "Internal Server Error" };
+                    let status_text = if status == 200 {
+                        "OK"
+                    } else {
+                        "Internal Server Error"
+                    };
                     let http = format!(
                         "HTTP/1.1 {status} {status_text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         resp_body.len()
@@ -1013,13 +968,21 @@ mod tests {
         assert_eq!(addr, sample_addr);
 
         let missing = rpc
-            .get_txout(OutPoint::new(Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap(), 99))
+            .get_txout(OutPoint::new(
+                Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                    .unwrap(),
+                99,
+            ))
             .await
             .unwrap();
         assert!(missing.is_none());
 
         let present = rpc
-            .get_txout(OutPoint::new(Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001").unwrap(), 0))
+            .get_txout(OutPoint::new(
+                Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                    .unwrap(),
+                0,
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -1153,9 +1116,12 @@ mod tests {
             }
         })
         .await;
-        let rpc_smart =
-            CoreRpcBackend::new(&url_smart, Network::Regtest, ChainProfile::Core30DefaultRegtest)
-                .unwrap();
+        let rpc_smart = CoreRpcBackend::new(
+            &url_smart,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
         assert_eq!(rpc_smart.estimate_feerate_sat_per_vb(0).await.unwrap(), 13);
 
         // 2. conf_target > 1008 clamps to 1008, and higher mempoolminfee overrides lower estimatesmartfee.
@@ -1180,10 +1146,16 @@ mod tests {
             }
         })
         .await;
-        let rpc_spike =
-            CoreRpcBackend::new(&url_spike, Network::Regtest, ChainProfile::Core30DefaultRegtest)
-                .unwrap();
-        assert_eq!(rpc_spike.estimate_feerate_sat_per_vb(5000).await.unwrap(), 51);
+        let rpc_spike = CoreRpcBackend::new(
+            &url_spike,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+        assert_eq!(
+            rpc_spike.estimate_feerate_sat_per_vb(5000).await.unwrap(),
+            51
+        );
 
         // 3. getmempoolinfo RPC error is ignored when estimatesmartfee already succeeded.
         let url_best_effort = spawn_mock_rpc_server(move |_headers, req| {
@@ -1209,7 +1181,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            rpc_best_effort.estimate_feerate_sat_per_vb(2).await.unwrap(),
+            rpc_best_effort
+                .estimate_feerate_sat_per_vb(2)
+                .await
+                .unwrap(),
             13
         );
 
@@ -1257,9 +1232,78 @@ mod tests {
             }
         })
         .await;
-        let rpc_floor =
-            CoreRpcBackend::new(&url_floor, Network::Regtest, ChainProfile::Core30DefaultRegtest)
-                .unwrap();
+        let rpc_floor = CoreRpcBackend::new(
+            &url_floor,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
         assert_eq!(rpc_floor.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn core_rpc_sign_psbt_inputs_refuses_unapproved_taproot_key_sig() {
+        let op_allowed = OutPoint::new(
+            Txid::from_str("0000000000000000000000000000000000000000000000000000000000000011")
+                .unwrap(),
+            0,
+        );
+        let op_unapproved = OutPoint::new(
+            Txid::from_str("0000000000000000000000000000000000000000000000000000000000000022")
+                .unwrap(),
+            1,
+        );
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![
+                bitcoin::TxIn {
+                    previous_output: op_allowed,
+                    script_sig: ScriptBuf::new(),
+                    sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: bitcoin::Witness::new(),
+                },
+                bitcoin::TxIn {
+                    previous_output: op_unapproved,
+                    script_sig: ScriptBuf::new(),
+                    sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                    witness: bitcoin::Witness::new(),
+                },
+            ],
+            output: vec![],
+        };
+        let psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+
+        let url = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let id = req["id"].clone();
+            assert_eq!(method, "walletprocesspsbt");
+            let b64 = req["params"][0].as_str().unwrap();
+            let mut returned = Psbt::deserialize(&BASE64_STANDARD.decode(b64).unwrap()).unwrap();
+            // Simulate Bitcoin Core signing the unapproved Taproot input (index 1).
+            let raw_schnorr =
+                bitcoin::secp256k1::schnorr::Signature::from_slice(&[0x33u8; 64]).unwrap();
+            returned.inputs[1].tap_key_sig = Some(bitcoin::taproot::Signature {
+                signature: raw_schnorr,
+                sighash_type: bitcoin::sighash::TapSighashType::Default,
+            });
+            let out_b64 = BASE64_STANDARD.encode(returned.serialize());
+            (
+                200,
+                json!({"result": {"psbt": out_b64, "complete": false}, "error": null, "id": id}),
+            )
+        })
+        .await;
+
+        let rpc = CoreRpcBackend::new(&url, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+            .unwrap();
+        let err = rpc
+            .sign_psbt_inputs(&psbt, &[op_allowed])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BtcError::Signing(ref msg) if msg.contains("unapproved wallet input")),
+            "expected unapproved signing refusal for tap_key_sig, got: {err}"
+        );
     }
 }

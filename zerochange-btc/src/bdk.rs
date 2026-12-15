@@ -7,32 +7,41 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bdk_wallet::bitcoin::bip32::{ChildNumber, Xpriv};
-use bdk_wallet::bitcoin::psbt::PsbtSighashType;
-use bdk_wallet::bitcoin::secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
-use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
+use bdk_wallet::bitcoin::secp256k1::{PublicKey as SecpPublicKey, SecretKey};
+use bdk_wallet::bitcoin::sighash::SighashCache;
 use bdk_wallet::bitcoin::{
-    Address, Block, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, PublicKey, ScriptBuf,
-    Txid,
+    Address, Block, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, ScriptBuf, Txid,
 };
 use bdk_wallet::chain::{BlockId, ChainPosition, ConfirmationBlockTime, Merge, TxUpdate};
 use bdk_wallet::descriptor::IntoWalletDescriptor;
 use bdk_wallet::file_store::Store as FileStore;
 use bdk_wallet::keys::DescriptorSecretKey;
+use bdk_wallet::miniscript::descriptor::Wildcard;
 use bdk_wallet::miniscript::Descriptor;
 use bdk_wallet::{ChangeSet, KeychainKind, Update, Wallet};
-use bitcoin::hashes::Hash as _;
 use rand::RngCore as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::esplora::EsploraTxStatus;
+use crate::util::{restrict_file_permissions_0600, shared_secp_all, sign_p2wpkh_psbt_input};
 use crate::{
-    BitcoinWallet, BoxFuture, BtcError, ChainSource as _, CoreRpcBackend, EsploraBackend,
-    SimChain, WalletUtxo,
+    BitcoinWallet, BoxFuture, BtcError, ChainSource as _, CoreRpcBackend, EsploraBackend, SimChain,
+    WalletUtxo,
 };
 
 const BDK_STORE_MAGIC: &[u8] = b"zerochange-bdk-v1";
+
+/// Upper bound on address indices scanned per keychain during Esplora sync (prevents DoS).
+const MAX_ESPLORA_SCAN_INDEX: u32 = 10_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WildcardKind {
+    None,
+    Unhardened,
+}
 
 /// Validated P2WPKH signing key material extracted from a descriptor at open time.
 #[derive(Clone)]
@@ -41,7 +50,7 @@ enum WpkhKeyMaterial {
     XPrv {
         xkey: Xpriv,
         base_path: bdk_wallet::bitcoin::bip32::DerivationPath,
-        is_wildcard: bool,
+        wildcard: WildcardKind,
     },
 }
 
@@ -49,12 +58,18 @@ impl WpkhKeyMaterial {
     fn from_descriptor(
         desc_str: &str,
         network: Network,
-    ) -> Result<(Self, bdk_wallet::descriptor::ExtendedDescriptor, bdk_wallet::keys::KeyMap), BtcError>
-    {
-        let secp = Secp256k1::new();
+    ) -> Result<
+        (
+            Self,
+            bdk_wallet::descriptor::ExtendedDescriptor,
+            bdk_wallet::keys::KeyMap,
+        ),
+        BtcError,
+    > {
+        let secp = shared_secp_all();
         let (extended, keymap) = desc_str
-            .into_wallet_descriptor(&secp, network)
-            .map_err(|e| BtcError::Other(format!("invalid BDK descriptor: {e}")))?;
+            .into_wallet_descriptor(secp, network)
+            .map_err(|_| BtcError::Other("invalid BDK descriptor".into()))?;
 
         let wpkh = match &extended {
             Descriptor::Wpkh(w) => w,
@@ -75,11 +90,22 @@ impl WpkhKeyMaterial {
 
         let material = match dsk {
             DescriptorSecretKey::Single(single) => WpkhKeyMaterial::Single(single.key.inner),
-            DescriptorSecretKey::XPrv(x) => WpkhKeyMaterial::XPrv {
-                xkey: x.xkey,
-                base_path: x.derivation_path.clone(),
-                is_wildcard: x.wildcard != bdk_wallet::miniscript::descriptor::Wildcard::None,
-            },
+            DescriptorSecretKey::XPrv(x) => {
+                let wildcard = match x.wildcard {
+                    Wildcard::None => WildcardKind::None,
+                    Wildcard::Unhardened => WildcardKind::Unhardened,
+                    Wildcard::Hardened => {
+                        return Err(BtcError::Other(
+                            "hardened wildcard descriptors (`/*'`) are not supported; use unhardened `/*`".into(),
+                        ));
+                    }
+                };
+                WpkhKeyMaterial::XPrv {
+                    xkey: x.xkey,
+                    base_path: x.derivation_path.clone(),
+                    wildcard,
+                }
+            }
             DescriptorSecretKey::MultiXPrv(_) => {
                 return Err(BtcError::Other(
                     "multipath descriptors are not supported directly; pass separate external and internal `wpkh(...)` descriptors"
@@ -96,30 +122,33 @@ impl WpkhKeyMaterial {
         index: u32,
         expected_spk: Option<&ScriptBuf>,
     ) -> Result<(SecretKey, CompressedPublicKey), BtcError> {
-        let secp = Secp256k1::new();
+        let secp = shared_secp_all();
         let sk = match self {
             Self::Single(sk) => *sk,
             Self::XPrv {
                 xkey,
                 base_path,
-                is_wildcard,
+                wildcard,
             } => {
                 let mut derived = xkey
-                    .derive_priv(&secp, base_path)
+                    .derive_priv(secp, base_path)
                     .map_err(|e| BtcError::Signing(format!("BIP32 derivation failed: {e}")))?;
-                if *is_wildcard {
-                    let child = ChildNumber::from_normal_idx(index).map_err(|e| {
-                        BtcError::Signing(format!("invalid child index {index}: {e}"))
-                    })?;
-                    derived = derived
-                        .derive_priv(&secp, &[child])
-                        .map_err(|e| BtcError::Signing(format!("BIP32 child derivation failed: {e}")))?;
+                match wildcard {
+                    WildcardKind::None => {}
+                    WildcardKind::Unhardened => {
+                        let child = ChildNumber::from_normal_idx(index).map_err(|e| {
+                            BtcError::Signing(format!("invalid child index {index}: {e}"))
+                        })?;
+                        derived = derived.derive_priv(secp, &[child]).map_err(|e| {
+                            BtcError::Signing(format!("BIP32 child derivation failed: {e}"))
+                        })?;
+                    }
                 }
                 derived.private_key
             }
         };
 
-        let pk = CompressedPublicKey(SecpPublicKey::from_secret_key(&secp, &sk));
+        let pk = CompressedPublicKey(SecpPublicKey::from_secret_key(secp, &sk));
         if let Some(spk) = expected_spk {
             let computed = ScriptBuf::new_p2wpkh(&pk.wpubkey_hash());
             if &computed != spk {
@@ -179,8 +208,10 @@ impl BdkWallet {
     pub fn generate_descriptors(network: Network) -> Result<(String, String), BtcError> {
         let mut seed = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut seed);
-        let xprv = Xpriv::new_master(network, &seed)
-            .map_err(|e| BtcError::Other(format!("failed to derive master xprv: {e}")))?;
+        let xprv_res = Xpriv::new_master(network, &seed)
+            .map_err(|e| BtcError::Other(format!("failed to derive master xprv: {e}")));
+        seed.zeroize();
+        let xprv = xprv_res?;
         let coin_type = match network {
             Network::Bitcoin => 0,
             _ => 1,
@@ -220,11 +251,18 @@ impl BdkWallet {
                             path.display()
                         ))
                     })?;
+                restrict_file_permissions_0600(path)?;
 
                 let mut wallet = match changeset {
                     Some(cs) if !cs.is_empty() => Wallet::load()
-                        .descriptor(KeychainKind::External, Some(external_descriptor.to_string()))
-                        .descriptor(KeychainKind::Internal, Some(internal_descriptor.to_string()))
+                        .descriptor(
+                            KeychainKind::External,
+                            Some(external_descriptor.to_string()),
+                        )
+                        .descriptor(
+                            KeychainKind::Internal,
+                            Some(internal_descriptor.to_string()),
+                        )
                         .extract_keys()
                         .check_network(network)
                         .load_wallet_no_persist(cs)
@@ -269,6 +307,12 @@ impl BdkWallet {
         })
     }
 
+    fn lock_inner(&self) -> Result<MutexGuard<'_, BdkWalletInner>, BtcError> {
+        self.inner
+            .lock()
+            .map_err(|_| BtcError::Other("BdkWallet lock poisoned".into()))
+    }
+
     /// Configured Bitcoin [`Network`].
     pub fn network(&self) -> Network {
         self.network
@@ -278,16 +322,13 @@ impl BdkWallet {
     pub fn local_tip_height(&self) -> u32 {
         self.inner
             .lock()
-            .expect("BdkWallet lock poisoned")
-            .wallet
-            .local_chain()
-            .tip()
-            .height()
+            .map(|i| i.wallet.local_chain().tip().height())
+            .unwrap_or(0)
     }
 
     /// Reveals and persists the next unused external P2WPKH address synchronously.
     pub fn new_address(&self) -> Result<Address, BtcError> {
-        let mut inner = self.inner.lock().expect("BdkWallet lock poisoned");
+        let mut inner = self.lock_inner()?;
         let info = inner.wallet.reveal_next_address(KeychainKind::External);
         inner.persist()?;
         Ok(info.address)
@@ -295,11 +336,10 @@ impl BdkWallet {
 
     /// Applies a confirmed Bitcoin `block` at `height` to this wallet and persists any changes.
     pub fn apply_block(&self, height: u32, block: &Block) -> Result<(), BtcError> {
-        let mut inner = self.inner.lock().expect("BdkWallet lock poisoned");
-        inner
-            .wallet
-            .apply_block(block, height)
-            .map_err(|e| BtcError::Other(format!("failed to apply block at height {height}: {e}")))?;
+        let mut inner = self.lock_inner()?;
+        inner.wallet.apply_block(block, height).map_err(|e| {
+            BtcError::Other(format!("failed to apply block at height {height}: {e}"))
+        })?;
         inner.persist()
     }
 
@@ -336,28 +376,38 @@ impl BdkWallet {
             let anchor_h = from - 1;
             let anchor_hash = rpc.get_block_hash(anchor_h).await?;
             let anchor_block = rpc.get_block(&anchor_hash).await?;
-            let mut inner = self.inner.lock().expect("BdkWallet lock poisoned");
-            let genesis_hash = inner.wallet.local_chain().genesis_hash();
-            inner
-                .wallet
-                .apply_block_connected_to(
-                    &anchor_block,
-                    anchor_h,
-                    bdk_wallet::chain::BlockId {
-                        height: 0,
-                        hash: genesis_hash,
-                    },
-                )
-                .map_err(|e| {
-                    BtcError::Other(format!("failed to anchor BDK wallet at height {anchor_h}: {e}"))
-                })?;
-            inner.persist()?;
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), BtcError> {
+                let mut inner = this.lock_inner()?;
+                let genesis_hash = inner.wallet.local_chain().genesis_hash();
+                inner
+                    .wallet
+                    .apply_block_connected_to(
+                        &anchor_block,
+                        anchor_h,
+                        bdk_wallet::chain::BlockId {
+                            height: 0,
+                            hash: genesis_hash,
+                        },
+                    )
+                    .map_err(|e| {
+                        BtcError::Other(format!(
+                            "failed to anchor BDK wallet at height {anchor_h}: {e}"
+                        ))
+                    })?;
+                inner.persist()
+            })
+            .await
+            .map_err(|e| BtcError::Other(format!("BDK anchor task failed: {e}")))??;
         }
 
         for h in from..=tip {
             let hash = rpc.get_block_hash(h).await?;
             let block = rpc.get_block(&hash).await?;
-            self.apply_block(h, &block)?;
+            let this = self.clone();
+            tokio::task::spawn_blocking(move || this.apply_block(h, &block))
+                .await
+                .map_err(|e| BtcError::Other(format!("BDK apply_block task failed: {e}")))??;
         }
         Ok(self.local_tip_height())
     }
@@ -374,7 +424,7 @@ impl BdkWallet {
         let tip = esplora.tip().await?;
 
         let (local_tip, revealed_ext, revealed_int) = {
-            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            let inner = self.lock_inner()?;
             (
                 inner.wallet.local_chain().tip(),
                 inner.wallet.derivation_index(KeychainKind::External),
@@ -418,7 +468,7 @@ impl BdkWallet {
             let mut consecutive_empty: usize = 0;
             loop {
                 let addr = {
-                    let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+                    let inner = self.lock_inner()?;
                     inner.wallet.peek_address(keychain, index).address
                 };
                 let txs = esplora.get_address_txs(&addr).await?;
@@ -443,6 +493,11 @@ impl BdkWallet {
                 if consecutive_empty >= stop_gap && past_revealed {
                     break;
                 }
+                if index >= MAX_ESPLORA_SCAN_INDEX {
+                    return Err(BtcError::Other(format!(
+                        "Esplora address scan exceeded cap ({MAX_ESPLORA_SCAN_INDEX}) on {keychain} keychain"
+                    )));
+                }
                 index = index.checked_add(1).ok_or_else(|| {
                     BtcError::Other(format!("derivation index overflow on {keychain} keychain"))
                 })?;
@@ -450,7 +505,7 @@ impl BdkWallet {
         }
 
         let known_txids: HashSet<Txid> = {
-            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            let inner = self.lock_inner()?;
             let graph = inner.wallet.tx_graph();
             discovered
                 .keys()
@@ -501,66 +556,70 @@ impl BdkWallet {
             }
         }
 
-        let mut inner = self.inner.lock().expect("BdkWallet lock poisoned");
-        let mut cp = inner.wallet.local_chain().tip();
-        let genesis_hash = inner.wallet.local_chain().genesis_hash();
+        let this = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<u32, BtcError> {
+            let mut inner = this.lock_inner()?;
+            let mut cp = inner.wallet.local_chain().tip();
+            let genesis_hash = inner.wallet.local_chain().genesis_hash();
 
-        reorg_blocks.sort_by_key(|b| b.height);
-        for block_id in reorg_blocks {
-            if block_id.height == 0 {
-                if block_id.hash != genesis_hash {
+            reorg_blocks.sort_by_key(|b| b.height);
+            for block_id in reorg_blocks {
+                if block_id.height == 0 {
+                    if block_id.hash != genesis_hash {
+                        return Err(BtcError::Other(format!(
+                            "Esplora genesis hash {} does not match wallet genesis {}",
+                            block_id.hash, genesis_hash
+                        )));
+                    }
+                    continue;
+                }
+                cp = cp.insert(block_id);
+            }
+
+            for (height, hash) in confirmed_blocks {
+                if height == 0 {
+                    if hash != genesis_hash {
+                        return Err(BtcError::Other(format!(
+                            "Esplora genesis hash {hash} does not match wallet genesis {genesis_hash}"
+                        )));
+                    }
+                    continue;
+                }
+                if height == tip.height && hash != tip.hash {
+                    return Err(BtcError::Other(
+                        "chain reorganized during Esplora sync; retry".into(),
+                    ));
+                }
+                cp = cp.insert(BlockId { height, hash });
+            }
+
+            if tip.height == 0 {
+                if tip.hash != genesis_hash {
                     return Err(BtcError::Other(format!(
                         "Esplora genesis hash {} does not match wallet genesis {}",
-                        block_id.hash, genesis_hash
+                        tip.hash, genesis_hash
                     )));
                 }
-                continue;
+            } else {
+                cp = cp.insert(BlockId {
+                    height: tip.height,
+                    hash: tip.hash,
+                });
             }
-            cp = cp.insert(block_id);
-        }
 
-        for (height, hash) in confirmed_blocks {
-            if height == 0 {
-                if hash != genesis_hash {
-                    return Err(BtcError::Other(format!(
-                        "Esplora genesis hash {hash} does not match wallet genesis {genesis_hash}"
-                    )));
-                }
-                continue;
-            }
-            if height == tip.height && hash != tip.hash {
-                return Err(BtcError::Other(
-                    "chain reorganized during Esplora sync; retry".into(),
-                ));
-            }
-            cp = cp.insert(BlockId { height, hash });
-        }
-
-        if tip.height == 0 {
-            if tip.hash != genesis_hash {
-                return Err(BtcError::Other(format!(
-                    "Esplora genesis hash {} does not match wallet genesis {}",
-                    tip.hash, genesis_hash
-                )));
-            }
-        } else {
-            cp = cp.insert(BlockId {
-                height: tip.height,
-                hash: tip.hash,
-            });
-        }
-
-        let update = Update {
-            last_active_indices,
-            tx_update,
-            chain: Some(cp),
-        };
-        inner
-            .wallet
-            .apply_update(update)
-            .map_err(|e| BtcError::Other(format!("failed to apply Esplora wallet update: {e}")))?;
-        inner.persist()?;
-        Ok(inner.wallet.local_chain().tip().height())
+            let update = Update {
+                last_active_indices,
+                tx_update,
+                chain: Some(cp),
+            };
+            inner.wallet.apply_update(update).map_err(|e| {
+                BtcError::Other(format!("failed to apply Esplora wallet update: {e}"))
+            })?;
+            inner.persist()?;
+            Ok(inner.wallet.local_chain().tip().height())
+        })
+        .await
+        .map_err(|e| BtcError::Other(format!("BDK Esplora apply_update task failed: {e}")))?
     }
 
     fn key_for_keychain(&self, keychain: KeychainKind) -> &WpkhKeyMaterial {
@@ -571,15 +630,15 @@ impl BdkWallet {
     }
 
     fn list_unspent_sync(&self, min_conf: u32) -> Result<Vec<WalletUtxo>, BtcError> {
-        let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+        let inner = self.lock_inner()?;
         let tip_height = inner.wallet.local_chain().tip().height();
         let mut out = Vec::new();
 
         for utxo in inner.wallet.list_unspent() {
             let confirmations = match utxo.chain_position {
-                ChainPosition::Confirmed { anchor, .. } => {
-                    tip_height.saturating_sub(anchor.block_id.height) + 1
-                }
+                ChainPosition::Confirmed { anchor, .. } => tip_height
+                    .saturating_sub(anchor.block_id.height)
+                    .saturating_add(1),
                 ChainPosition::Unconfirmed { .. } => 0,
             };
             if confirmations < min_conf {
@@ -603,9 +662,12 @@ impl BdkWallet {
         Ok(out)
     }
 
-    fn secret_key_for_outpoint_sync(&self, outpoint: OutPoint) -> Result<Option<[u8; 32]>, BtcError> {
+    fn secret_key_for_outpoint_sync(
+        &self,
+        outpoint: OutPoint,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, BtcError> {
         let found = {
-            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            let inner = self.lock_inner()?;
             inner.wallet.get_utxo(outpoint)
         };
         let Some(utxo) = found else {
@@ -614,7 +676,7 @@ impl BdkWallet {
         let (sk, _) = self
             .key_for_keychain(utxo.keychain)
             .derive_keypair(utxo.derivation_index, Some(&utxo.txout.script_pubkey))?;
-        Ok(Some(sk.secret_bytes()))
+        Ok(Some(Zeroizing::new(sk.secret_bytes())))
     }
 
     fn sign_psbt_inputs_sync(
@@ -625,16 +687,14 @@ impl BdkWallet {
         let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
         let mut signed = psbt.clone();
         if signed.inputs.len() != signed.unsigned_tx.input.len() {
-            return Err(BtcError::Psbt(
-                "PSBT input metadata length mismatch".into(),
-            ));
+            return Err(BtcError::Psbt("PSBT input metadata length mismatch".into()));
         }
 
         // Resolve wallet ownership for every input under the lock, refusing any unapproved
         // wallet-owned input before signing anything.
         let mut to_sign: Vec<(usize, KeychainKind, u32, bdk_wallet::bitcoin::TxOut)> = Vec::new();
         {
-            let inner = self.inner.lock().expect("BdkWallet lock poisoned");
+            let inner = self.lock_inner()?;
             for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
                 let op = txin.previous_output;
                 let owned = if let Some(utxo) = inner.wallet.get_utxo(op) {
@@ -644,6 +704,7 @@ impl BdkWallet {
                         signed.inputs[idx]
                             .non_witness_utxo
                             .as_ref()
+                            .filter(|tx| tx.compute_txid() == op.txid)
                             .and_then(|tx| tx.output.get(op.vout as usize).cloned())
                     });
                     prevout.and_then(|txout| {
@@ -667,44 +728,20 @@ impl BdkWallet {
             }
         }
 
-        let secp = Secp256k1::signing_only();
         let mut sighash_cache = SighashCache::new(&psbt.unsigned_tx);
 
         for (idx, keychain, derivation_index, prevout) in to_sign {
-            if !prevout.script_pubkey.is_p2wpkh() {
-                return Err(BtcError::Signing(format!(
-                    "input {idx} owned script is not P2WPKH"
-                )));
-            }
             let (sk, compressed_pk) = self
                 .key_for_keychain(keychain)
                 .derive_keypair(derivation_index, Some(&prevout.script_pubkey))?;
-
-            if let Some(ty) = signed.inputs[idx].sighash_type {
-                if ty != PsbtSighashType::from(EcdsaSighashType::All) {
-                    return Err(BtcError::Signing(format!(
-                        "refusing to sign input {idx} with non-SIGHASH_ALL sighash type {ty}"
-                    )));
-                }
-            }
-            let sighash_type = EcdsaSighashType::All;
-
-            let sighash = sighash_cache
-                .p2wpkh_signature_hash(idx, &prevout.script_pubkey, prevout.value, sighash_type)
-                .map_err(|e| BtcError::Signing(format!("input {idx} sighash error: {e}")))?;
-            let msg = Message::from_digest(sighash.to_byte_array());
-            let sig = secp.sign_ecdsa(&msg, &sk);
-            let ecdsa_sig = bdk_wallet::bitcoin::ecdsa::Signature {
-                signature: sig,
-                sighash_type,
-            };
-
-            signed.inputs[idx]
-                .partial_sigs
-                .insert(PublicKey::from(compressed_pk), ecdsa_sig);
-            if signed.inputs[idx].witness_utxo.is_none() {
-                signed.inputs[idx].witness_utxo = Some(prevout);
-            }
+            sign_p2wpkh_psbt_input(
+                &mut signed,
+                &mut sighash_cache,
+                idx,
+                prevout,
+                &sk,
+                compressed_pk,
+            )?;
         }
 
         Ok(signed)
@@ -713,11 +750,21 @@ impl BdkWallet {
 
 impl BitcoinWallet for BdkWallet {
     fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
-        Box::pin(async move { self.list_unspent_sync(min_conf) })
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.list_unspent_sync(min_conf))
+                .await
+                .map_err(|e| BtcError::Other(format!("BDK list_unspent task failed: {e}")))?
+        })
     }
 
     fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
-        Box::pin(async move { self.new_address() })
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.new_address())
+                .await
+                .map_err(|e| BtcError::Other(format!("BDK fresh_address task failed: {e}")))?
+        })
     }
 
     fn sign_psbt_inputs(
@@ -725,16 +772,26 @@ impl BitcoinWallet for BdkWallet {
         psbt: &Psbt,
         inputs_to_sign: &[OutPoint],
     ) -> BoxFuture<'_, Result<Psbt, BtcError>> {
+        let this = self.clone();
         let psbt = psbt.clone();
         let allowed = inputs_to_sign.to_vec();
-        Box::pin(async move { self.sign_psbt_inputs_sync(&psbt, &allowed) })
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.sign_psbt_inputs_sync(&psbt, &allowed))
+                .await
+                .map_err(|e| BtcError::Other(format!("BDK sign_psbt_inputs task failed: {e}")))?
+        })
     }
 
     fn secret_key_for_outpoint(
         &self,
         outpoint: OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
-        Box::pin(async move { self.secret_key_for_outpoint_sync(outpoint) })
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
+        let this = self.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.secret_key_for_outpoint_sync(outpoint))
+                .await
+                .map_err(|e| BtcError::Other(format!("BDK secret_key task failed: {e}")))?
+        })
     }
 }
 
@@ -742,6 +799,9 @@ impl BitcoinWallet for BdkWallet {
 mod tests {
     use super::*;
     use crate::{finalize_p2wpkh_psbt, ChainSource, SplitBackend};
+    use bdk_wallet::bitcoin::psbt::PsbtSighashType;
+    use bdk_wallet::bitcoin::secp256k1::Secp256k1;
+    use bdk_wallet::bitcoin::sighash::EcdsaSighashType;
     use bitcoin::absolute::LockTime;
     use bitcoin::transaction::Version;
     use bitcoin::{Amount, Sequence, Transaction, TxIn, TxOut, Witness};
@@ -774,7 +834,7 @@ mod tests {
             .unwrap()
             .expect("BDK wallet exports secret key for owned UTXO");
         let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+        let sk = SecretKey::from_slice(&*sk_bytes).unwrap();
         let pk = CompressedPublicKey(SecpPublicKey::from_secret_key(&secp, &sk));
         assert_eq!(
             ScriptBuf::new_p2wpkh(&pk.wpubkey_hash()),
@@ -813,7 +873,10 @@ mod tests {
         let psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
 
         let err = reloaded.sign_psbt_inputs(&psbt, &[op1]).await.unwrap_err();
-        assert!(matches!(err, BtcError::Signing(_)), "unexpected error: {err}");
+        assert!(
+            matches!(err, BtcError::Signing(_)),
+            "unexpected error: {err}"
+        );
 
         // Approving both inputs succeeds and broadcasts cleanly on SimChain via SplitBackend!
         let split = SplitBackend::new(sim.clone(), reloaded);
@@ -839,9 +902,13 @@ mod tests {
 
         // Watch-only descriptor without private key rejected.
         let watch_only = "wpkh(tpubD6NzVbkrYhZ4XgiXtGrdW5XDAPFCL9h7we1vwbptoa6o7Uck6h2a3a5B2W9cK6B5X3L7tR6B4qS2R7a2H5mE3gN5uJ7F8bY3Z2wH8gV9A1/84'/1'/0'/0/*)";
-        assert!(
-            BdkWallet::open(Network::Regtest, watch_only, &int, Some(&dir.path().join("w"))).is_err()
-        );
+        assert!(BdkWallet::open(
+            Network::Regtest,
+            watch_only,
+            &int,
+            Some(&dir.path().join("w"))
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -1046,14 +1113,11 @@ mod tests {
                         }
                         filled += n;
                     }
-                    let body =
-                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
-                            .to_string();
+                    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                        .to_string();
 
                     let (status, ct, resp_body) = match (method, path) {
-                        ("GET", "/blocks/tip/hash") => {
-                            (200, "text/plain", block3_hash.to_string())
-                        }
+                        ("GET", "/blocks/tip/hash") => (200, "text/plain", block3_hash.to_string()),
                         ("GET", p) if p == format!("/block/{block3_hash}") => (
                             200,
                             "application/json",
@@ -1130,7 +1194,7 @@ mod tests {
             .unwrap()
             .expect("secret key available for discovered change UTXO");
         let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+        let sk = SecretKey::from_slice(&*sk_bytes).unwrap();
         let pk = CompressedPublicKey(SecpPublicKey::from_secret_key(&secp, &sk));
         assert_eq!(
             ScriptBuf::new_p2wpkh(&pk.wpubkey_hash()),
@@ -1170,5 +1234,28 @@ mod tests {
             broadcast_seen.lock().unwrap().as_slice(),
             &[broadcasted_txid]
         );
+    }
+
+    #[tokio::test]
+    async fn bdk_wallet_rejects_hardened_wildcard_and_sets_0600_perms() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("perms.bdk.store");
+
+        let (ext, int) = BdkWallet::generate_descriptors(Network::Regtest).unwrap();
+        let ext_h = ext.replace("/*)", "/*')");
+        let int_h = int.replace("/*)", "/*')");
+        let err = BdkWallet::open(Network::Regtest, &ext_h, &int_h, None).unwrap_err();
+        assert!(
+            err.to_string().contains("hardened wildcard"),
+            "expected hardened wildcard rejection, got: {err}"
+        );
+
+        let _bdk = BdkWallet::open(Network::Regtest, &ext, &int, Some(&db_path)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

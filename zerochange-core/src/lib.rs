@@ -1,8 +1,10 @@
 //! ZeroChange Maker daemon and Taker CoinJoin orchestrator over LiCash `tx-lock`s.
 
+mod db_util;
 pub mod maker;
 pub mod taker;
 pub mod transport;
+mod tx_util;
 
 use thiserror::Error;
 use zerochange_btc::BtcError;
@@ -14,8 +16,8 @@ pub use maker::{
 };
 pub use taker::{
     CoinJoinOutcome, PayJoinConfig, PayJoinDirectionPreference, PayJoinOutcome,
-    PersistedTakerRound, RecoveredRound, RecoveryAction, RoundConfig, TakerClient,
-    TakerRoundState, TakerStore,
+    PersistedTakerRound, RecoveredRound, RecoveryAction, RoundConfig, TakerClient, TakerRoundState,
+    TakerStore,
 };
 pub use transport::http::{maker_router, HttpRoundSession, HttpTransport, DEFAULT_HTTP_TIMEOUT};
 pub use transport::nostr::{

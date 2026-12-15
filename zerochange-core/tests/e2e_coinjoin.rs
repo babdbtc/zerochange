@@ -151,7 +151,11 @@ async fn changeless_coinjoin_3_makers_happy_path() {
     };
 
     // Verify changeless structure: 4 equal outputs + 1 taker change output (ZERO maker change outputs!).
-    assert_eq!(tx.output.len(), 5, "expected 4 equal + 1 taker change outputs");
+    assert_eq!(
+        tx.output.len(),
+        5,
+        "expected 4 equal + 1 taker change outputs"
+    );
     let equal_count = tx
         .output
         .iter()
@@ -191,7 +195,10 @@ async fn changeless_coinjoin_3_makers_happy_path() {
             .expect("poll_settlements");
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].settled, Some(Settled::Pay));
-        assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+        assert_eq!(
+            held_ecash(&maker.licash.wallet),
+            Msat::sats(expected_payout)
+        );
         assert_eq!(
             maker.service.available_headroom_sat(),
             maker.service.config().max_ecash_change_sat - expected_payout
@@ -321,8 +328,22 @@ async fn taker_withholding_pays_makers_by_default_at_expiry() {
 
     let maker_funds = [5_045_000u64, 5_095_000u64];
     let makers = [
-        spawn_maker(&hub, &sim, 32, default_maker_config("maker-1"), maker_funds[0]).await,
-        spawn_maker(&hub, &sim, 33, default_maker_config("maker-2"), maker_funds[1]).await,
+        spawn_maker(
+            &hub,
+            &sim,
+            32,
+            default_maker_config("maker-1"),
+            maker_funds[0],
+        )
+        .await,
+        spawn_maker(
+            &hub,
+            &sim,
+            33,
+            default_maker_config("maker-2"),
+            maker_funds[1],
+        )
+        .await,
     ];
 
     let equal_sat = 5_000_000u64;
@@ -379,7 +400,10 @@ async fn taker_withholding_pays_makers_by_default_at_expiry() {
             .expect("poll_settlements");
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].settled, Some(Settled::Pay));
-        assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+        assert_eq!(
+            held_ecash(&maker.licash.wallet),
+            Msat::sats(expected_payout)
+        );
     }
 
     let taker_lock = taker_licash
@@ -460,7 +484,10 @@ async fn two_party_changeless_payjoin_change_to_ecash() {
     hub.sync_from_sim(&sim);
 
     // Recipient wallet sees its confirmed 5_000_000 sat UTXO on-chain.
-    let recipient_utxos = recipient_btc.list_unspent(1).await.expect("recipient utxos");
+    let recipient_utxos = recipient_btc
+        .list_unspent(1)
+        .await
+        .expect("recipient utxos");
     assert_eq!(recipient_utxos.len(), 1);
     assert_eq!(recipient_utxos[0].amount_sat, payment_sat);
 
@@ -469,7 +496,10 @@ async fn two_party_changeless_payjoin_change_to_ecash() {
     let settled = lp.service.poll_settlements().await.expect("lp settlements");
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].settled, Some(Settled::Pay));
-    assert_eq!(held_ecash(&lp.licash.wallet), Msat::sats(expected_lp_payout));
+    assert_eq!(
+        held_ecash(&lp.licash.wallet),
+        Msat::sats(expected_lp_payout)
+    );
 
     let taker_lock = taker_licash
         .wallet
@@ -605,7 +635,14 @@ async fn abort_requires_valid_token_and_is_rejected_after_sign() {
 
     let maker_fund = 5_060_000u64;
     let equal_sat = 5_000_000u64;
-    let maker = spawn_maker(&hub, &sim, 62, default_maker_config("maker-auth"), maker_fund).await;
+    let maker = spawn_maker(
+        &hub,
+        &sim,
+        62,
+        default_maker_config("maker-auth"),
+        maker_fund,
+    )
+    .await;
     let http = reqwest::Client::new();
 
     let sk_a = taker_btc
@@ -922,7 +959,10 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
         .expect("poll_settlements");
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].settled, Some(Settled::Pay));
-    assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+    assert_eq!(
+        held_ecash(&maker.licash.wallet),
+        Msat::sats(expected_payout)
+    );
     assert_eq!(
         maker.service.available_headroom_sat(),
         max_headroom - expected_payout,
@@ -935,9 +975,8 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
     let _licash_guard = maker.licash;
     drop(maker.service);
 
-    let restarted = Arc::new(
-        MakerService::open(wallet_reopen, btc_reopen, cfg).expect("reopen MakerService"),
-    );
+    let restarted =
+        Arc::new(MakerService::open(wallet_reopen, btc_reopen, cfg).expect("reopen MakerService"));
     assert_eq!(
         restarted.available_headroom_sat(),
         max_headroom - expected_payout,
@@ -955,9 +994,8 @@ async fn headroom_stays_reduced_after_settlement_and_state_persists_across_resta
     });
 
     // Replaying the previous PoDLE secret key/commitment must STILL be rejected with 409 Conflict!
-    let podle_replay =
-        PodleProof::create(&sk_taker, taker_utxo.outpoint, "round-after-restart")
-            .expect("podle replay");
+    let podle_replay = PodleProof::create(&sk_taker, taker_utxo.outpoint, "round-after-restart")
+        .expect("podle replay");
     let http = reqwest::Client::new();
     let replay_resp = http
         .post(format!("{restarted_url}/v1/fill"))
@@ -1014,7 +1052,10 @@ impl ChainSource for FailingBroadcastChain {
         ChainSource::checkpoint(&self.inner, height)
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         ChainSource::estimate_feerate_sat_per_vb(&self.inner, conf_target)
     }
 }
@@ -1202,7 +1243,11 @@ async fn maker_rejects_psbt_spending_unoffered_maker_utxo() {
     )
     .expect("build evil coinjoin");
 
-    let hub_info = taker_licash.wallet.hub_info(HUB_URL).await.expect("hub_info");
+    let hub_info = taker_licash
+        .wallet
+        .hub_info(HUB_URL)
+        .await
+        .expect("hub_info");
     let locks = hub_info.locks.expect("locks");
     let (lock, handovers) = taker_licash
         .wallet
@@ -1255,7 +1300,14 @@ async fn concurrent_sign_and_abort_requests_cannot_race() {
 
     let taker_btc = Arc::new(sim.new_wallet("taker"));
     let taker_utxo = sim.fund(&taker_btc, 5_500_000).expect("fund taker");
-    let maker = spawn_maker(&hub, &sim, 152, default_maker_config("maker-race"), 5_060_000).await;
+    let maker = spawn_maker(
+        &hub,
+        &sim,
+        152,
+        default_maker_config("maker-race"),
+        5_060_000,
+    )
+    .await;
 
     let taker_licash = create_licash_wallet(&hub, 151, None).await;
     let mint = hub.mint_payment(&taker_licash.wallet.address(), 500_000);
@@ -1316,7 +1368,11 @@ async fn concurrent_sign_and_abort_requests_cannot_race() {
     )
     .expect("build coinjoin");
 
-    let hub_info = taker_licash.wallet.hub_info(HUB_URL).await.expect("hub_info");
+    let hub_info = taker_licash
+        .wallet
+        .hub_info(HUB_URL)
+        .await
+        .expect("hub_info");
     let locks = hub_info.locks.expect("locks");
     let (lock, handovers) = taker_licash
         .wallet
@@ -1429,7 +1485,10 @@ async fn custom_headroom_provider_overrides_static_cap() {
         })
         .await
         .expect("fill must succeed once dynamic provider allows 60_000 sat");
-    assert_eq!(maker.available_headroom_sat(), 60_000 - fill.total_payout_sat());
+    assert_eq!(
+        maker.available_headroom_sat(),
+        60_000 - fill.total_payout_sat()
+    );
 }
 
 #[tokio::test]
@@ -1530,7 +1589,10 @@ async fn arbitrary_amount_2_party_payjoin_zero_equal_fingerprint() {
     let settled = lp.service.poll_settlements().await.expect("lp settlements");
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].settled, Some(Settled::Pay));
-    assert_eq!(held_ecash(&lp.licash.wallet), Msat::sats(expected_lp_payout));
+    assert_eq!(
+        held_ecash(&lp.licash.wallet),
+        Msat::sats(expected_lp_payout)
+    );
 
     let taker_lock = taker_licash
         .wallet
@@ -1630,7 +1692,10 @@ async fn bdk_taker_and_maker_changeless_coinjoin_with_podle() {
     let settled = maker_service.poll_settlements().await.unwrap();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].settled, Some(Settled::Pay));
-    assert_eq!(held_ecash(&maker_licash.wallet), Msat::sats(expected_payout));
+    assert_eq!(
+        held_ecash(&maker_licash.wallet),
+        Msat::sats(expected_payout)
+    );
 
     let taker_lock = taker_licash.wallet.follow_lock(&lock_id).await.unwrap();
     assert_eq!(taker_lock.state, LockState::Paid(txid.to_byte_array()));
@@ -1645,11 +1710,19 @@ impl BitcoinWallet for NoSigningWallet {
         &self,
         _min_conf: u32,
     ) -> BoxFuture<'_, Result<Vec<zerochange_btc::WalletUtxo>, BtcError>> {
-        Box::pin(async { Err(BtcError::Signing("wallet keys unavailable during recovery".into())) })
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "wallet keys unavailable during recovery".into(),
+            ))
+        })
     }
 
     fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
-        Box::pin(async { Err(BtcError::Signing("wallet keys unavailable during recovery".into())) })
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "wallet keys unavailable during recovery".into(),
+            ))
+        })
     }
 
     fn sign_psbt_inputs(
@@ -1657,14 +1730,22 @@ impl BitcoinWallet for NoSigningWallet {
         _psbt: &bitcoin::Psbt,
         _inputs_to_sign: &[OutPoint],
     ) -> BoxFuture<'_, Result<bitcoin::Psbt, BtcError>> {
-        Box::pin(async { Err(BtcError::Signing("recovery must not require signing keys".into())) })
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "recovery must not require signing keys".into(),
+            ))
+        })
     }
 
     fn secret_key_for_outpoint(
         &self,
         _outpoint: OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
-        Box::pin(async { Err(BtcError::Signing("recovery must not require secret keys".into())) })
+    ) -> BoxFuture<'_, Result<Option<zerochange_btc::Zeroizing<[u8; 32]>>, BtcError>> {
+        Box::pin(async {
+            Err(BtcError::Signing(
+                "recovery must not require secret keys".into(),
+            ))
+        })
     }
 }
 
@@ -1704,7 +1785,10 @@ impl ChainSource for HangOnBroadcastChain {
         ChainSource::checkpoint(&self.inner, height)
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         ChainSource::estimate_feerate_sat_per_vb(&self.inner, conf_target)
     }
 }
@@ -1777,12 +1861,9 @@ async fn taker_crash_after_lock_recovers_via_presigned_conflict_without_keys() {
 
     // Restart with a keyless read-only ChainSource backend against the same SQLite recovery DB.
     let keyless_btc = Arc::new(SplitBackend::new(sim.clone(), NoSigningWallet));
-    let recovered_taker = TakerClient::open(
-        taker_licash.wallet.clone(),
-        keyless_btc,
-        Some(&state_db),
-    )
-    .expect("reopen taker with state DB");
+    let recovered_taker =
+        TakerClient::open(taker_licash.wallet.clone(), keyless_btc, Some(&state_db))
+            .expect("reopen taker with state DB");
 
     let interrupted = recovered_taker.interrupted_rounds().unwrap();
     assert_eq!(interrupted.len(), 1);
@@ -1796,7 +1877,10 @@ async fn taker_crash_after_lock_recovers_via_presigned_conflict_without_keys() {
         .expect("first recover_rounds");
     assert_eq!(first_pass.len(), 1);
     assert_eq!(first_pass[0].previous_state, TakerRoundState::Locked);
-    assert_eq!(first_pass[0].current_state, TakerRoundState::ConflictBroadcast);
+    assert_eq!(
+        first_pass[0].current_state,
+        TakerRoundState::ConflictBroadcast
+    );
     assert!(matches!(
         &first_pass[0].action,
         RecoveryAction::BroadcastConflict { lock_id: lid, .. } if lid == &lock_id
@@ -1826,7 +1910,10 @@ async fn taker_crash_after_lock_recovers_via_presigned_conflict_without_keys() {
         .await
         .expect("final recover_rounds");
     assert_eq!(final_pass.len(), 1);
-    assert_eq!(final_pass[0].current_state, TakerRoundState::SettledRefunded);
+    assert_eq!(
+        final_pass[0].current_state,
+        TakerRoundState::SettledRefunded
+    );
     assert_eq!(
         final_pass[0].action,
         RecoveryAction::SettledRefunded {
@@ -1906,7 +1993,11 @@ async fn taker_crash_after_finalization_completes_coinjoin_on_recovery() {
             }
             _ = hit.notified() => {}
         }
-        assert_eq!(sim.mempool_len(), 0, "final_tx was not broadcast before crash");
+        assert_eq!(
+            sim.mempool_len(),
+            0,
+            "final_tx was not broadcast before crash"
+        );
     }
 
     // Restart keyless Taker against the persisted state DB.
@@ -1949,7 +2040,10 @@ async fn taker_crash_after_finalization_completes_coinjoin_on_recovery() {
     let maker_settled = maker.service.poll_settlements().await.unwrap();
     assert_eq!(maker_settled.len(), 1);
     assert_eq!(maker_settled[0].settled, Some(Settled::Pay));
-    assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+    assert_eq!(
+        held_ecash(&maker.licash.wallet),
+        Msat::sats(expected_payout)
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -2134,8 +2228,7 @@ async fn change_sweep_payjoin_zero_change_from_zero_ecash() {
     let merchant_btc = Arc::new(sim.new_wallet("merchant"));
     let merchant_addr = merchant_btc.new_address();
 
-    let transport =
-        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
     let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
 
     let payment_sat = 80_000u64;
@@ -2206,7 +2299,10 @@ async fn change_sweep_payjoin_zero_change_from_zero_ecash() {
         .await
         .expect("maker poll_outgoing_sweeps");
     assert_eq!(maker_updates.len(), 1);
-    assert_eq!(maker_updates[0].current_state, OutgoingSweepState::SettledPaid);
+    assert_eq!(
+        maker_updates[0].current_state,
+        OutgoingSweepState::SettledPaid
+    );
     assert!(matches!(
         &maker_updates[0].action,
         OutgoingSweepAction::SettledPaid { txid, .. } if txid == &outcome.txid.to_string()
@@ -2265,8 +2361,7 @@ async fn topup_payjoin_zero_change_2in_2out() {
     let merchant_btc = Arc::new(sim.new_wallet("merchant"));
     let merchant_addr = merchant_btc.new_address();
 
-    let transport =
-        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
     let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
 
     let payment_sat = 80_000u64;
@@ -2294,10 +2389,7 @@ async fn topup_payjoin_zero_change_2in_2out() {
         outcome.offchain_payout_sat,
         outcome.delta_sat + outcome.maker_fee_sat
     );
-    assert_eq!(
-        outcome.miner_fee_sat,
-        2 * estimate_p2wpkh_tx_vbytes(2, 2)
-    );
+    assert_eq!(outcome.miner_fee_sat, 2 * estimate_p2wpkh_tx_vbytes(2, 2));
 
     let tx: Transaction = deserialize_hex(&outcome.tx_hex).expect("deserialize payjoin tx");
     assert_eq!(tx.compute_txid(), outcome.txid);
@@ -2336,12 +2428,12 @@ async fn topup_payjoin_zero_change_2in_2out() {
     assert_eq!(maker_settled.len(), 1);
     assert_eq!(maker_settled[0].settled, Some(Settled::Pay));
 
-    let taker_recovered = taker
-        .recover_rounds()
-        .await
-        .expect("taker recover_rounds");
+    let taker_recovered = taker.recover_rounds().await.expect("taker recover_rounds");
     assert_eq!(taker_recovered.len(), 1);
-    assert_eq!(taker_recovered[0].current_state, TakerRoundState::SettledPaid);
+    assert_eq!(
+        taker_recovered[0].current_state,
+        TakerRoundState::SettledPaid
+    );
     assert!(matches!(
         &taker_recovered[0].action,
         RecoveryAction::SettledPaid { txid, .. } if txid == &outcome.txid.to_string()
@@ -2388,8 +2480,7 @@ async fn bidirectional_maker_self_rebalancing_auto_payjoin() {
     assert_eq!(held_ecash(&taker_licash.wallet), Msat::ZERO);
 
     let merchant_btc = Arc::new(sim.new_wallet("merchant"));
-    let transport =
-        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
     let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
 
     // Round 1: Taker has 0 ecash + 100_000 sat UTXO, pays 80_000 sat with Auto -> ChangeSweep!
@@ -2523,7 +2614,8 @@ async fn change_sweep_flaky_taker_triggers_maker_conflict_refund() {
     maker_cfg.fee_ppm = 500;
     maker_cfg.min_depth = 1;
     let maker = spawn_maker(&hub, &sim, 207, maker_cfg, 200_000).await;
-    let maker_initial_utxo = maker.btc.list_unspent(1).await.expect("maker initial utxo")[0].clone();
+    let maker_initial_utxo =
+        maker.btc.list_unspent(1).await.expect("maker initial utxo")[0].clone();
     let maker_mint = hub.mint_payment(&maker.licash.wallet.address(), 50_000);
     maker
         .licash
@@ -2539,8 +2631,7 @@ async fn change_sweep_flaky_taker_triggers_maker_conflict_refund() {
     let taker_licash = create_licash_wallet(&hub, 208, Some(&sim)).await;
     let merchant_btc = Arc::new(sim.new_wallet("merchant"));
 
-    let transport =
-        HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).expect("HttpTransport::direct");
     let taker = TakerClient::new(taker_licash.wallet.clone(), taker_btc.clone());
     taker.set_skip_sweep_finalize_for_test(true);
 
@@ -2583,7 +2674,10 @@ async fn change_sweep_flaky_taker_triggers_maker_conflict_refund() {
         .expect("maker poll pass 1");
     assert_eq!(pass1.len(), 1);
     assert_eq!(pass1[0].previous_state, OutgoingSweepState::Locked);
-    assert_eq!(pass1[0].current_state, OutgoingSweepState::ConflictBroadcast);
+    assert_eq!(
+        pass1[0].current_state,
+        OutgoingSweepState::ConflictBroadcast
+    );
     assert!(matches!(
         &pass1[0].action,
         OutgoingSweepAction::BroadcastConflict { conflict_txid, .. }
@@ -2613,7 +2707,11 @@ async fn change_sweep_flaky_taker_triggers_maker_conflict_refund() {
         .is_empty());
 
     // Maker's L1 UTXO moved to its conflict refund address.
-    let maker_utxos = maker.btc.list_unspent(1).await.expect("maker utxos after refund");
+    let maker_utxos = maker
+        .btc
+        .list_unspent(1)
+        .await
+        .expect("maker utxos after refund");
     assert_eq!(maker_utxos.len(), 1);
     assert_eq!(maker_utxos[0].outpoint.txid, expected_conflict_txid);
     assert_ne!(maker_utxos[0].outpoint, maker_initial_utxo.outpoint);
@@ -2729,12 +2827,9 @@ async fn change_sweep_maker_crash_recovery_after_lock_refunds_via_conflict() {
     };
 
     // Instantiate a brand-new MakerService against the same SQLite DB, Wallet, and SimWallet.
-    let recovered_maker = MakerService::open(
-        maker_licash.wallet.clone(),
-        maker_btc.clone(),
-        maker_cfg,
-    )
-    .expect("recovered MakerService::open");
+    let recovered_maker =
+        MakerService::open(maker_licash.wallet.clone(), maker_btc.clone(), maker_cfg)
+            .expect("recovered MakerService::open");
 
     let persisted = recovered_maker
         .active_outgoing_sweeps()
@@ -2750,13 +2845,20 @@ async fn change_sweep_maker_crash_recovery_after_lock_refunds_via_conflict() {
         .expect("recovered poll pass 1");
     assert_eq!(pass1.len(), 1);
     assert_eq!(pass1[0].previous_state, OutgoingSweepState::Locked);
-    assert_eq!(pass1[0].current_state, OutgoingSweepState::ConflictBroadcast);
+    assert_eq!(
+        pass1[0].current_state,
+        OutgoingSweepState::ConflictBroadcast
+    );
     assert!(matches!(
         &pass1[0].action,
         OutgoingSweepAction::BroadcastConflict { conflict_txid, .. }
             if conflict_txid == &expected_conflict_txid.to_string()
     ));
-    assert_eq!(sim.mempool_len(), 1, "persisted conflict tx must be in mempool");
+    assert_eq!(
+        sim.mempool_len(),
+        1,
+        "persisted conflict tx must be in mempool"
+    );
 
     // Mine 2 blocks + sync hub -> second poll settles Refunded and frees UTXO!
     sim.mine(2);
@@ -2835,7 +2937,8 @@ async fn sighash_type_injection_rejected_in_coinjoin_and_change_sweep() {
         .expect("sk cj present");
     let cj_round_id = "sighash-coinjoin-round".to_string();
     let equal_sat = 5_000_000u64;
-    let podle_cj = PodleProof::create(&sk_cj, taker_cj_utxo.outpoint, &cj_round_id).expect("podle cj");
+    let podle_cj =
+        PodleProof::create(&sk_cj, taker_cj_utxo.outpoint, &cj_round_id).expect("podle cj");
     let cj_fill: MakerFillResponse = http
         .post(format!("{}/v1/fill", maker.url))
         .json(&FillRequest {
@@ -2963,7 +3066,10 @@ async fn sighash_type_injection_rejected_in_coinjoin_and_change_sweep() {
         .json()
         .await
         .expect("abort json");
-    assert!(abort_resp.released, "rejected CoinJoin reservation should still be abortable");
+    assert!(
+        abort_resp.released,
+        "rejected CoinJoin reservation should still be abortable"
+    );
 
     // 2. ChangeSweep: inject NONE|ANYONECANPAY on Maker's input and send POST /v1/sweep/lock -> 400 Bad Request.
     let merchant_btc = Arc::new(sim.new_wallet("merchant"));
@@ -2978,8 +3084,8 @@ async fn sighash_type_injection_rejected_in_coinjoin_and_change_sweep() {
         .expect("sk sweep lookup")
         .expect("sk sweep present");
     let sweep_round_id = "sighash-sweep-round".to_string();
-    let podle_sweep =
-        PodleProof::create(&sk_sweep, taker_sweep_utxo.outpoint, &sweep_round_id).expect("podle sweep");
+    let podle_sweep = PodleProof::create(&sk_sweep, taker_sweep_utxo.outpoint, &sweep_round_id)
+        .expect("podle sweep");
     let sweep_fill: MakerFillResponse = http
         .post(format!("{}/v1/fill", maker.url))
         .json(&FillRequest {
@@ -3103,7 +3209,8 @@ async fn empty_conflict_window_expiry_rejected_in_both_directions() {
         .expect("sk A")
         .expect("sk A present");
     let sweep_round_id = "empty-window-sweep".to_string();
-    let podle_a = PodleProof::create(&sk_a, taker_a_utxo.outpoint, &sweep_round_id).expect("podle A");
+    let podle_a =
+        PodleProof::create(&sk_a, taker_a_utxo.outpoint, &sweep_round_id).expect("podle A");
     let sweep_fill: MakerFillResponse = http
         .post(format!("{}/v1/fill", sweep_maker.url))
         .json(&FillRequest {
@@ -3164,13 +3271,11 @@ async fn empty_conflict_window_expiry_rejected_in_both_directions() {
         StatusCode::BAD_REQUEST,
         "Maker must reject empty (H, H+1) conflict window in ChangeSweep"
     );
-    assert!(
-        sweep_maker
-            .service
-            .active_outgoing_sweeps()
-            .expect("active_outgoing_sweeps")
-            .is_empty()
-    );
+    assert!(sweep_maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active_outgoing_sweeps")
+        .is_empty());
     assert_eq!(
         held_ecash(&sweep_maker.licash.wallet),
         Msat::sats(50_000),
@@ -3304,13 +3409,11 @@ async fn change_sweep_rejects_underfunded_conflict_utxo_at_high_feerate() {
         matches!(err, CoreError::MakerError { .. }),
         "expected MakerError from underfunded conflict UTXO, got {err:?}"
     );
-    assert!(
-        tiny_maker
-            .service
-            .active_outgoing_sweeps()
-            .expect("active_outgoing_sweeps")
-            .is_empty()
-    );
+    assert!(tiny_maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active_outgoing_sweeps")
+        .is_empty());
     assert_eq!(
         held_ecash(&tiny_maker.licash.wallet),
         Msat::sats(50_000),
@@ -3415,13 +3518,11 @@ async fn change_sweep_rejects_underfunded_conflict_utxo_at_high_feerate() {
         StatusCode::CONFLICT,
         "Maker must return 409 Conflict instead of clamping conflict_fee_sat downward"
     );
-    assert!(
-        spike_maker
-            .service
-            .active_outgoing_sweeps()
-            .expect("active_outgoing_sweeps")
-            .is_empty()
-    );
+    assert!(spike_maker
+        .service
+        .active_outgoing_sweeps()
+        .expect("active_outgoing_sweeps")
+        .is_empty());
     assert_eq!(
         held_ecash(&spike_maker.licash.wallet),
         Msat::sats(50_000),
@@ -3436,7 +3537,9 @@ struct HangOnSignProxyState {
     hit: Arc<tokio::sync::Notify>,
 }
 
-async fn proxy_offer(State(state): State<HangOnSignProxyState>) -> Result<Json<MakerOffer>, StatusCode> {
+async fn proxy_offer(
+    State(state): State<HangOnSignProxyState>,
+) -> Result<Json<MakerOffer>, StatusCode> {
     let resp = state
         .client
         .get(format!("{}/v1/offer", state.target_url))
@@ -3548,8 +3651,7 @@ async fn topup_flaky_maker_conflict_refund_and_taker_crash_recovery() {
             .await
             .expect_err("TopUp with flaky Maker must fail and broadcast conflict tx");
         assert!(
-            err.to_string().contains("failed to sign")
-                || err.to_string().contains("conflict"),
+            err.to_string().contains("failed to sign") || err.to_string().contains("conflict"),
             "unexpected error: {err}"
         );
         assert_eq!(
@@ -3615,9 +3717,7 @@ async fn topup_flaky_maker_conflict_refund_and_taker_crash_recovery() {
             .route("/v1/abort", post(proxy_abort))
             .route("/v1/sign", post(proxy_hang_on_sign))
             .with_state(proxy_state);
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind proxy");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
         let proxy_url = format!("http://{}", listener.local_addr().expect("proxy addr"));
         let proxy_task = tokio::spawn(async move {
             let _ = axum::serve(listener, proxy_router).await;
@@ -3654,7 +3754,11 @@ async fn topup_flaky_maker_conflict_refund_and_taker_crash_recovery() {
                 }
                 _ = sign_hit.notified() => {}
             }
-            assert_eq!(sim.mempool_len(), 0, "no tx broadcast before simulated crash");
+            assert_eq!(
+                sim.mempool_len(),
+                0,
+                "no tx broadcast before simulated crash"
+            );
         }
 
         proxy_task.abort();
@@ -3662,12 +3766,9 @@ async fn topup_flaky_maker_conflict_refund_and_taker_crash_recovery() {
 
         // Reopen with keyless ChainSource (`NoSigningWallet`) against the same SQLite DB.
         let keyless_btc = Arc::new(SplitBackend::new(sim.clone(), NoSigningWallet));
-        let recovered_taker = TakerClient::open(
-            taker_licash.wallet.clone(),
-            keyless_btc,
-            Some(&state_db),
-        )
-        .expect("reopen keyless taker");
+        let recovered_taker =
+            TakerClient::open(taker_licash.wallet.clone(), keyless_btc, Some(&state_db))
+                .expect("reopen keyless taker");
 
         let interrupted = recovered_taker
             .interrupted_rounds()
@@ -3705,16 +3806,11 @@ async fn topup_flaky_maker_conflict_refund_and_taker_crash_recovery() {
             .expect("keyless recover pass 2");
         assert_eq!(pass2.len(), 1);
         assert_eq!(pass2[0].current_state, TakerRoundState::SettledRefunded);
-        assert_eq!(
-            pass2[0].action,
-            RecoveryAction::SettledRefunded { lock_id }
-        );
-        assert!(
-            recovered_taker
-                .active_rounds()
-                .expect("active_rounds")
-                .is_empty()
-        );
+        assert_eq!(pass2[0].action, RecoveryAction::SettledRefunded { lock_id });
+        assert!(recovered_taker
+            .active_rounds()
+            .expect("active_rounds")
+            .is_empty());
         assert!(
             held_ecash(&taker_licash.wallet) > Msat::sats(49_000),
             "Taker ecash must be refunded after keyless recovery: got {:?}",
@@ -3789,8 +3885,16 @@ async fn p2tr_recipient_and_multi_utxo_zero_change_payjoin_at_1sat_vb() {
 
     let actual_tx: Transaction = deserialize_hex(&outcome.tx_hex).expect("deserialize tx");
     assert_eq!(actual_tx.compute_txid(), outcome.txid);
-    assert_eq!(actual_tx.input.len(), 3, "expected 2 taker inputs + 1 maker input");
-    assert_eq!(actual_tx.output.len(), 2, "expected exact 2 outputs (zero change)");
+    assert_eq!(
+        actual_tx.input.len(),
+        3,
+        "expected 2 taker inputs + 1 maker input"
+    );
+    assert_eq!(
+        actual_tx.output.len(),
+        2,
+        "expected exact 2 outputs (zero change)"
+    );
 
     // Verify Taker selected the two 50_000 sat UTXOs and left the oversized 200_000 sat UTXO untouched.
     let tx_inputs: Vec<OutPoint> = actual_tx.input.iter().map(|i| i.previous_output).collect();
@@ -3836,7 +3940,10 @@ async fn p2tr_recipient_and_multi_utxo_zero_change_payjoin_at_1sat_vb() {
     sim.mine(2);
     hub.sync_from_sim(&sim);
 
-    let taker_settled = taker.poll_owed_locks().await.expect("taker poll_owed_locks");
+    let taker_settled = taker
+        .poll_owed_locks()
+        .await
+        .expect("taker poll_owed_locks");
     assert_eq!(taker_settled.len(), 1);
     assert_eq!(taker_settled[0].settled, Some(Settled::Pay));
 
@@ -3846,13 +3953,19 @@ async fn p2tr_recipient_and_multi_utxo_zero_change_payjoin_at_1sat_vb() {
         .await
         .expect("maker poll_outgoing_sweeps");
     assert_eq!(maker_updates.len(), 1);
-    assert_eq!(maker_updates[0].current_state, OutgoingSweepState::SettledPaid);
+    assert_eq!(
+        maker_updates[0].current_state,
+        OutgoingSweepState::SettledPaid
+    );
 
     assert_eq!(
         held_ecash(&taker_licash.wallet),
         Msat::sats(outcome.offchain_payout_sat)
     );
-    let taker_remaining = taker_btc.list_unspent(1).await.expect("taker remaining utxos");
+    let taker_remaining = taker_btc
+        .list_unspent(1)
+        .await
+        .expect("taker remaining utxos");
     assert_eq!(taker_remaining.len(), 1);
     assert_eq!(taker_remaining[0].outpoint, oversized_utxo.outpoint);
     assert_eq!(taker_remaining[0].amount_sat, 200_000);
@@ -3934,7 +4047,11 @@ async fn bdk_wallet_bidirectional_zero_change_payjoin() {
     assert_eq!(r1.direction, PayJoinDirection::ChangeSweep);
     let tx1: Transaction = deserialize_hex(&r1.tx_hex).expect("deserialize tx1");
     assert_eq!(tx1.input.len(), 2);
-    assert_eq!(tx1.output.len(), 2, "Round 1 must be strictly 2-output zero-change");
+    assert_eq!(
+        tx1.output.len(),
+        2,
+        "Round 1 must be strictly 2-output zero-change"
+    );
 
     sim.mine(2);
     hub.sync_from_sim(&sim);
@@ -3991,7 +4108,11 @@ async fn bdk_wallet_bidirectional_zero_change_payjoin() {
     assert_eq!(r2.direction, PayJoinDirection::TopUp);
     let tx2: Transaction = deserialize_hex(&r2.tx_hex).expect("deserialize tx2");
     assert_eq!(tx2.input.len(), 2);
-    assert_eq!(tx2.output.len(), 2, "Round 2 must be strictly 2-output zero-change");
+    assert_eq!(
+        tx2.output.len(),
+        2,
+        "Round 2 must be strictly 2-output zero-change"
+    );
 
     sim.mine(2);
     hub.sync_from_sim(&sim);
@@ -4172,7 +4293,10 @@ impl ChainSource for TipOverrideChain {
         ChainSource::checkpoint(&self.inner, height)
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         ChainSource::estimate_feerate_sat_per_vb(&self.inner, conf_target)
     }
 }
@@ -4323,8 +4447,12 @@ async fn change_sweep_rejects_unsigned_finalize_tx_and_rbf_recovers_mempool_stuc
             maker_sim_wallet,
         ));
         let maker_service = Arc::new(
-            MakerService::open(maker_licash.wallet.clone(), maker_backend.clone(), maker_cfg)
-                .expect("MakerService::open"),
+            MakerService::open(
+                maker_licash.wallet.clone(),
+                maker_backend.clone(),
+                maker_cfg,
+            )
+            .expect("MakerService::open"),
         );
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -4364,7 +4492,11 @@ async fn change_sweep_rejects_unsigned_finalize_tx_and_rbf_recovers_mempool_stuc
             .await
             .expect("normal ChangeSweep broadcast into mempool");
 
-        assert_eq!(sim.mempool_len(), 1, "final_tx must sit in mempool unconfirmed");
+        assert_eq!(
+            sim.mempool_len(),
+            1,
+            "final_tx must sit in mempool unconfirmed"
+        );
         assert!(
             sim.get_txout(maker_initial_utxo.outpoint).is_none(),
             "maker UTXO must be spent in mempool by final_tx"
@@ -4393,7 +4525,10 @@ async fn change_sweep_rejects_unsigned_finalize_tx_and_rbf_recovers_mempool_stuc
             .expect("poll_outgoing_sweeps near expiry");
         assert_eq!(pass1.len(), 1);
         assert_eq!(pass1[0].previous_state, OutgoingSweepState::Broadcast);
-        assert_eq!(pass1[0].current_state, OutgoingSweepState::ConflictBroadcast);
+        assert_eq!(
+            pass1[0].current_state,
+            OutgoingSweepState::ConflictBroadcast
+        );
         assert!(matches!(
             &pass1[0].action,
             OutgoingSweepAction::BroadcastConflict { conflict_txid, .. }
@@ -4420,12 +4555,10 @@ async fn change_sweep_rejects_unsigned_finalize_tx_and_rbf_recovers_mempool_stuc
             &pass2[0].action,
             OutgoingSweepAction::SettledRefunded { .. }
         ));
-        assert!(
-            maker_service
-                .active_outgoing_sweeps()
-                .expect("active_outgoing_sweeps after refund")
-                .is_empty()
-        );
+        assert!(maker_service
+            .active_outgoing_sweeps()
+            .expect("active_outgoing_sweeps after refund")
+            .is_empty());
 
         // Verify Maker's conflict tx confirmed (NOT final_tx), Merchant got 0, Maker ecash refunded.
         let maker_utxos = maker_backend

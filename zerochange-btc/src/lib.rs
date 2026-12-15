@@ -5,13 +5,18 @@ pub mod bdk;
 pub mod esplora;
 pub mod rpc;
 pub mod sim;
+mod util;
 
 use std::future::Future;
 use std::pin::Pin;
 
-use bitcoin::{Address, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::{
+    Address, BlockHash, CompressedPublicKey, Network, OutPoint, Psbt, ScriptBuf, Transaction,
+    TxOut, Txid,
+};
 use licash::chain::Checkpoint;
 use serde::{Deserialize, Serialize};
+pub use zeroize::Zeroizing;
 
 pub use bdk::BdkWallet;
 pub use esplora::EsploraBackend;
@@ -28,7 +33,7 @@ pub enum BtcError {
     InvalidUrl(String),
 
     #[error("HTTP transport error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     #[error("Bitcoin Core RPC error {code}: {message}")]
     Rpc { code: i64, message: String },
@@ -145,7 +150,8 @@ pub trait ChainSource: Send + Sync {
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>>;
 
     /// Estimates a conservative confirmation feerate in sat/vB (always >= 1) for `conf_target` blocks.
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>>;
+    fn estimate_feerate_sat_per_vb(&self, conf_target: u32)
+        -> BoxFuture<'_, Result<u64, BtcError>>;
 }
 
 /// Async interface to a Bitcoin wallet capable of listing UTXOs, generating fresh addresses,
@@ -168,7 +174,7 @@ pub trait BitcoinWallet: Send + Sync {
     fn secret_key_for_outpoint(
         &self,
         outpoint: OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>>;
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>>;
 }
 
 /// Combined Bitcoin chain data source and wallet.
@@ -229,7 +235,10 @@ impl<C: ChainSource, W: Send + Sync> ChainSource for SplitBackend<C, W> {
         self.chain.checkpoint(height)
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         self.chain.estimate_feerate_sat_per_vb(conf_target)
     }
 }
@@ -254,7 +263,7 @@ impl<C: Send + Sync, W: BitcoinWallet> BitcoinWallet for SplitBackend<C, W> {
     fn secret_key_for_outpoint(
         &self,
         outpoint: OutPoint,
-    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
         self.wallet.secret_key_for_outpoint(outpoint)
     }
 }

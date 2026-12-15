@@ -1,6 +1,6 @@
 [package]
 name = "zerochange-btc"
-description = "Bitcoin Core RPC backend and in-memory regtest simulator for ZeroChange"
+description = "Bitcoin Core RPC, Esplora, BDK descriptor wallet, and in-memory regtest simulator for ZeroChange"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -19,6 +19,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio.workspace = true
 rand.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]
+workspace = true

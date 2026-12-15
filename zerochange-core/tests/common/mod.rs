@@ -83,9 +83,7 @@ impl InProcessHub {
         let mut last = self.last_synced_height.lock().expect("sync lock");
         let blocks = sim_chain.blocks_from(*last + 1);
         for (height, block) in blocks {
-            self.hub
-                .observe(height, &block)
-                .expect("hub.observe block");
+            self.hub.observe(height, &block).expect("hub.observe block");
             *last = height;
         }
         let tip = sim_chain.tip();
@@ -94,7 +92,11 @@ impl InProcessHub {
                 .hub
                 .synced(tip.height, &tip.hash.to_byte_array())
                 .expect("hub.synced");
-            assert!(reached, "hub did not reach synced tip height {}", tip.height);
+            assert!(
+                reached,
+                "hub did not reach synced tip height {}",
+                tip.height
+            );
         }
     }
 
@@ -180,11 +182,7 @@ impl InProcessHub {
     }
 }
 
-fn mint_note(
-    keys: &IssuerKeys,
-    to: &OwnerKeys,
-    amount: Msat,
-) -> (Note, licash::note::Derivation) {
+fn mint_note(keys: &IssuerKeys, to: &OwnerKeys, amount: Msat) -> (Note, licash::note::Derivation) {
     let d = Ephemeral::random()
         .derive(&to.address(), amount, Branch::Pay, 0)
         .expect("derive minted note");

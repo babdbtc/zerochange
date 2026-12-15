@@ -16,11 +16,22 @@ use licash::chain::Checkpoint;
 use licash::spend::ChainProfile;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
+use crate::util::{
+    build_checkpoint_from_headers, error_snippet, percent_decode, read_capped_bytes,
+    read_capped_text, sanitize_http_error, validate_hostport,
+};
 use crate::{BoxFuture, BtcError, ChainSource, ChainTip};
 
 /// Number of confirmed transactions returned per Esplora `/address/:addr/txs` page.
 const ESPLORA_CHAIN_PAGE_SIZE: usize = 25;
+
+/// Maximum Esplora pagination pages fetched for a single address (prevents malicious infinite loops).
+const MAX_ADDRESS_TX_PAGES: usize = 200;
+
+/// Maximum HTTP response payload accepted from an Esplora server (8 MiB).
+const MAX_ESPLORA_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Confirmation status of an Esplora transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -78,9 +89,9 @@ struct ParsedEsploraUrl {
     /// Sanitized base URL without userinfo, query string, fragment, or trailing `/`.
     base_url: String,
     /// Optional `Authorization: Basic ...` header extracted from URL userinfo.
-    auth_header: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
     /// Optional query string preserved for requests but omitted from redacted displays.
-    query: Option<String>,
+    query: Option<Zeroizing<String>>,
 }
 
 /// Redacts userinfo and query/fragment components from an HTTP(S) URL.
@@ -145,7 +156,7 @@ fn parse_esplora_url(raw: &str) -> Result<ParsedEsploraUrl, BtcError> {
         None => (None, authority),
     };
 
-    validate_hostport(hostport)?;
+    validate_hostport(hostport, "Esplora URL")?;
 
     let auth_header = match userinfo {
         Some(info) => {
@@ -153,102 +164,26 @@ fn parse_esplora_url(raw: &str) -> Result<ParsedEsploraUrl, BtcError> {
                 Some(idx) => (&info[..idx], &info[idx + 1..]),
                 None => (info, ""),
             };
-            let user = percent_decode(raw_user)?;
-            let pass = percent_decode(raw_pass)?;
-            let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));
-            Some(format!("Basic {encoded}"))
+            let user = Zeroizing::new(percent_decode(raw_user, "Esplora URL")?);
+            let pass = Zeroizing::new(percent_decode(raw_pass, "Esplora URL")?);
+            let combined = Zeroizing::new(format!("{}:{}", *user, *pass));
+            let encoded = Zeroizing::new(BASE64_STANDARD.encode(combined.as_bytes()));
+            Some(Zeroizing::new(format!("Basic {}", *encoded)))
         }
         None => None,
     };
 
     let trimmed_path = path.trim_end_matches('/');
     let base_url = format!("{scheme}://{hostport}{trimmed_path}");
-    let query = query_opt.filter(|q| !q.is_empty()).map(str::to_string);
+    let query = query_opt
+        .filter(|q| !q.is_empty())
+        .map(|q| Zeroizing::new(q.to_string()));
 
     Ok(ParsedEsploraUrl {
         base_url,
         auth_header,
         query,
     })
-}
-
-fn validate_hostport(hostport: &str) -> Result<(), BtcError> {
-    if hostport.is_empty() {
-        return Err(BtcError::InvalidUrl("missing host in Esplora URL".into()));
-    }
-    if hostport.starts_with('[') {
-        let close = hostport
-            .find(']')
-            .ok_or_else(|| BtcError::InvalidUrl("unclosed IPv6 host bracket".into()))?;
-        if close <= 1 {
-            return Err(BtcError::InvalidUrl("empty IPv6 host".into()));
-        }
-        let after = &hostport[close + 1..];
-        if !after.is_empty() {
-            let port_str = after
-                .strip_prefix(':')
-                .ok_or_else(|| BtcError::InvalidUrl(format!("invalid host/port: {hostport}")))?;
-            parse_port(port_str)?;
-        }
-        return Ok(());
-    }
-
-    let (host, port_opt) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (hostport, None),
-    };
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return Err(BtcError::InvalidUrl(format!("invalid host: {hostport}")));
-    }
-    if let Some(port_str) = port_opt {
-        parse_port(port_str)?;
-    }
-    Ok(())
-}
-
-fn parse_port(port_str: &str) -> Result<u16, BtcError> {
-    let port: u16 = port_str
-        .parse()
-        .map_err(|_| BtcError::InvalidUrl(format!("invalid port: {port_str}")))?;
-    if port == 0 {
-        return Err(BtcError::InvalidUrl("port cannot be 0".into()));
-    }
-    Ok(port)
-}
-
-fn percent_decode(input: &str) -> Result<String, BtcError> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(BtcError::InvalidUrl(
-                    "truncated percent-encoding in Esplora URL".into(),
-                ));
-            }
-            let hi = hex_nibble(bytes[i + 1])?;
-            let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out)
-        .map_err(|_| BtcError::InvalidUrl("invalid UTF-8 in Esplora URL credentials".into()))
-}
-
-fn hex_nibble(b: u8) -> Result<u8, BtcError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(BtcError::InvalidUrl(
-            "invalid hex escape in Esplora URL credentials".into(),
-        )),
-    }
 }
 
 /// Convert an Esplora floating-point feerate in sat/vB into a conservative ceiling integer
@@ -269,8 +204,8 @@ pub struct EsploraBackend {
     client: reqwest::Client,
     base_url: String,
     redacted_url: String,
-    auth_header: Option<String>,
-    query: Option<String>,
+    auth_header: Option<Zeroizing<String>>,
+    query: Option<Zeroizing<String>>,
     has_proxy: bool,
     network: Network,
     profile: ChainProfile,
@@ -309,20 +244,25 @@ impl EsploraBackend {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none());
 
         let proxy_trimmed = proxy.map(str::trim).filter(|s| !s.is_empty());
         let has_proxy = if let Some(proxy_url) = proxy_trimmed {
-            let proxy_cfg = reqwest::Proxy::all(proxy_url)
-                .map_err(|e| BtcError::InvalidUrl(format!("invalid proxy URL: {e}")))?;
+            let proxy_cfg = reqwest::Proxy::all(proxy_url).map_err(|_| {
+                BtcError::InvalidUrl(
+                    "invalid proxy URL (expected http://, https://, socks5://, or socks5h://)"
+                        .into(),
+                )
+            })?;
             builder = builder.proxy(proxy_cfg);
             true
         } else {
             false
         };
 
-        let client = builder.build()?;
+        let client = builder.build().map_err(sanitize_http_error)?;
 
         Ok(Self {
             client,
@@ -348,7 +288,7 @@ impl EsploraBackend {
 
     fn build_url(&self, path: &str) -> String {
         match &self.query {
-            Some(q) => format!("{}{path}?{q}", self.base_url),
+            Some(q) => format!("{}{path}?{}", self.base_url, q.as_str()),
             None => format!("{}{path}", self.base_url),
         }
     }
@@ -358,18 +298,20 @@ impl EsploraBackend {
         tracing::debug!(endpoint = %self.redacted_url, path, "sending Esplora GET request");
         let mut req = self.client.get(&url);
         if let Some(auth) = &self.auth_header {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
+            req = req.header(reqwest::header::AUTHORIZATION, auth.as_str());
         }
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(sanitize_http_error)?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let body = read_capped_bytes(resp, 4096)
+                .await
+                .map(|b| error_snippet(&b))
+                .unwrap_or_default();
             return Err(BtcError::Other(format!(
-                "Esplora GET {path} failed with HTTP {status}: {}",
-                body.trim()
+                "Esplora GET {path} failed with HTTP {status}: {body}"
             )));
         }
         Ok(Some(resp))
@@ -380,12 +322,14 @@ impl EsploraBackend {
             .get_optional(path)
             .await?
             .ok_or_else(|| BtcError::Other(format!("Esplora GET {path} returned HTTP 404")))?;
-        Ok(resp.text().await?)
+        read_capped_text(resp, MAX_ESPLORA_RESPONSE_BYTES).await
     }
 
     async fn get_text_optional(&self, path: &str) -> Result<Option<String>, BtcError> {
         match self.get_optional(path).await? {
-            Some(resp) => Ok(Some(resp.text().await?)),
+            Some(resp) => Ok(Some(
+                read_capped_text(resp, MAX_ESPLORA_RESPONSE_BYTES).await?,
+            )),
             None => Ok(None),
         }
     }
@@ -395,7 +339,7 @@ impl EsploraBackend {
             .get_optional(path)
             .await?
             .ok_or_else(|| BtcError::Other(format!("Esplora GET {path} returned HTTP 404")))?;
-        let bytes = resp.bytes().await?;
+        let bytes = read_capped_bytes(resp, MAX_ESPLORA_RESPONSE_BYTES).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -405,7 +349,7 @@ impl EsploraBackend {
     ) -> Result<Option<T>, BtcError> {
         match self.get_optional(path).await? {
             Some(resp) => {
-                let bytes = resp.bytes().await?;
+                let bytes = read_capped_bytes(resp, MAX_ESPLORA_RESPONSE_BYTES).await?;
                 Ok(Some(serde_json::from_slice(&bytes)?))
             }
             None => Ok(None),
@@ -464,9 +408,7 @@ impl EsploraBackend {
     /// following Esplora chain pagination (`/address/{address}/txs/chain/{last_seen_txid}`)
     /// whenever a confirmed page contains at least 25 transactions.
     pub async fn get_address_txs(&self, address: &Address) -> Result<Vec<EsploraTx>, BtcError> {
-        let first_page: Vec<EsploraTx> = self
-            .get_json(&format!("/address/{address}/txs"))
-            .await?;
+        let first_page: Vec<EsploraTx> = self.get_json(&format!("/address/{address}/txs")).await?;
 
         let mut seen: HashSet<Txid> = HashSet::with_capacity(first_page.len());
         let mut all: Vec<EsploraTx> = Vec::with_capacity(first_page.len());
@@ -488,7 +430,14 @@ impl EsploraBackend {
         }
 
         let mut cursor = last_confirmed_txid;
+        let mut pages_fetched = 1usize;
         while let Some(last_seen) = cursor {
+            if pages_fetched >= MAX_ADDRESS_TX_PAGES {
+                return Err(BtcError::Other(format!(
+                    "Esplora address history for {address} exceeded pagination cap ({MAX_ADDRESS_TX_PAGES} pages)"
+                )));
+            }
+            pages_fetched += 1;
             let page: Vec<EsploraTx> = self
                 .get_json(&format!("/address/{address}/txs/chain/{last_seen}"))
                 .await?;
@@ -541,7 +490,9 @@ impl EsploraBackend {
         confirmed_only: bool,
     ) -> Result<Option<TxOut>, BtcError> {
         let outspend_path = format!("/tx/{}/outspend/{}", outpoint.txid, outpoint.vout);
-        let Some(outspend) = self.get_json_optional::<EsploraOutspend>(&outspend_path).await?
+        let Some(outspend) = self
+            .get_json_optional::<EsploraOutspend>(&outspend_path)
+            .await?
         else {
             return Ok(None);
         };
@@ -589,18 +540,23 @@ impl EsploraBackend {
             .header(reqwest::header::CONTENT_TYPE, "text/plain")
             .body(tx_hex);
         if let Some(auth) = &self.auth_header {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
+            req = req.header(reqwest::header::AUTHORIZATION, auth.as_str());
         }
 
-        let resp = req.send().await?;
+        let resp = req.send().await.map_err(sanitize_http_error)?;
         let status = resp.status();
-        let body = resp.text().await?;
+        let body_bytes = read_capped_bytes(resp, 64 * 1024).await?;
         if !status.is_success() {
             return Err(BtcError::Rpc {
                 code: -(status.as_u16() as i64),
-                message: body.trim().to_string(),
+                message: error_snippet(&body_bytes),
             });
         }
+        let body = String::from_utf8(body_bytes).map_err(|e| {
+            BtcError::Other(format!(
+                "Esplora broadcast returned non-UTF-8 response: {e}"
+            ))
+        })?;
 
         let returned = Txid::from_str(body.trim()).map_err(|e| {
             BtcError::Other(format!(
@@ -637,7 +593,8 @@ impl EsploraBackend {
             }
         }
 
-        let anchor_hash = anchor_hash.expect("range start..=height is non-empty");
+        let anchor_hash = anchor_hash
+            .ok_or_else(|| BtcError::Checkpoint("checkpoint height range was empty".into()))?;
         let status: EsploraBlockStatus = self
             .get_json(&format!("/block/{anchor_hash}/status"))
             .await?;
@@ -658,14 +615,7 @@ impl EsploraBackend {
             None => None,
         };
 
-        let anchor = *headers.last().expect("headers is non-empty");
-        let header_bytes: [u8; 80] = consensus::serialize(&anchor)
-            .try_into()
-            .map_err(|_| BtcError::Checkpoint("serialized header is not 80 bytes".into()))?;
-        let times: Vec<u32> = headers.iter().map(|h| h.time).collect();
-
-        Checkpoint::new(self.profile, height, header_bytes, times, period_start)
-            .map_err(|e| BtcError::Checkpoint(format!("checkpoint at height {height}: {e}")))
+        build_checkpoint_from_headers(self.profile, height, &headers, period_start)
     }
 
     async fn estimate_feerate_sat_per_vb_impl(&self, conf_target: u32) -> Result<u64, BtcError> {
@@ -720,7 +670,10 @@ impl ChainSource for EsploraBackend {
         Box::pin(self.checkpoint_impl(height))
     }
 
-    fn estimate_feerate_sat_per_vb(&self, conf_target: u32) -> BoxFuture<'_, Result<u64, BtcError>> {
+    fn estimate_feerate_sat_per_vb(
+        &self,
+        conf_target: u32,
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         Box::pin(self.estimate_feerate_sat_per_vb_impl(conf_target))
     }
 }
@@ -793,9 +746,8 @@ mod tests {
                         filled += n;
                     }
 
-                    let body =
-                        String::from_utf8_lossy(&buf[header_end..header_end + content_len])
-                            .to_string();
+                    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
+                        .to_string();
                     let (status, content_type, resp_body) = handler(method, path, &body);
                     let status_text = match status {
                         200 => "OK",
@@ -843,7 +795,13 @@ mod tests {
         assert!(!dbg.contains("proxypass"));
 
         // Invalid URLs rejected.
-        for bad in ["", "ftp://host/api", "esplora.example.com", "http://", "http://host:0"] {
+        for bad in [
+            "",
+            "ftp://host/api",
+            "esplora.example.com",
+            "http://",
+            "http://host:0",
+        ] {
             assert!(matches!(
                 EsploraBackend::new(bad, Network::Regtest, ChainProfile::Core30DefaultRegtest),
                 Err(BtcError::InvalidUrl(_))
@@ -1039,12 +997,20 @@ mod tests {
             esplora.get_txout(op_unconf).await.unwrap().unwrap().value,
             Amount::from_sat(50_000)
         );
-        assert!(esplora.get_confirmed_txout(op_unconf).await.unwrap().is_none());
+        assert!(esplora
+            .get_confirmed_txout(op_unconf)
+            .await
+            .unwrap()
+            .is_none());
 
         // Missing tx (404) -> both are None.
         let op_missing = OutPoint::new(txid_missing, 0);
         assert!(esplora.get_txout(op_missing).await.unwrap().is_none());
-        assert!(esplora.get_confirmed_txout(op_missing).await.unwrap().is_none());
+        assert!(esplora
+            .get_confirmed_txout(op_missing)
+            .await
+            .unwrap()
+            .is_none());
 
         // Broadcast happy path.
         assert_eq!(
@@ -1088,7 +1054,11 @@ mod tests {
                         .iter()
                         .find(|(_, b)| b.block_hash().to_string() == hash_str)
                         .unwrap();
-                    return (200, "text/plain", hex::encode(consensus::serialize(&blk.header)));
+                    return (
+                        200,
+                        "text/plain",
+                        hex::encode(consensus::serialize(&blk.header)),
+                    );
                 }
                 if let Some(hash_str) = rest.strip_suffix("/status") {
                     let (h, _) = blocks_ok
@@ -1170,7 +1140,11 @@ mod tests {
                         .iter()
                         .find(|(_, b)| b.block_hash().to_string() == hash_str)
                         .unwrap();
-                    return (200, "text/plain", hex::encode(consensus::serialize(&blk.header)));
+                    return (
+                        200,
+                        "text/plain",
+                        hex::encode(consensus::serialize(&blk.header)),
+                    );
                 }
             }
             panic!("unexpected request: {path}");
@@ -1227,10 +1201,16 @@ mod tests {
             (200, "application/json", "{}".to_string())
         })
         .await;
-        let esplora_empty =
-            EsploraBackend::new(&url_empty, Network::Regtest, ChainProfile::Core30DefaultRegtest)
-                .unwrap();
-        assert_eq!(esplora_empty.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
+        let esplora_empty = EsploraBackend::new(
+            &url_empty,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+        assert_eq!(
+            esplora_empty.estimate_feerate_sat_per_vb(3).await.unwrap(),
+            1
+        );
     }
 
     #[tokio::test]

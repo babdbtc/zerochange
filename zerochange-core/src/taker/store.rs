@@ -9,13 +9,15 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitcoin::{OutPoint, Txid};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zerochange_proto::RoundMode;
 
+use crate::db_util::{
+    now_unix_i64, open_sqlite_db, round_mode_from_str, round_mode_to_str, table_has_column,
+};
 use crate::CoreError;
 
 /// Lifecycle state of a persisted ZeroChange Taker round.
@@ -197,26 +199,10 @@ impl TakerStore {
     /// Opens (or creates in memory when `path` is `None`) the Taker SQLite recovery database
     /// and ensures required tables exist.
     pub fn open(path: Option<&Path>) -> Result<Self, CoreError> {
-        let db = match path {
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            CoreError::Other(format!(
-                                "failed to create taker state DB directory '{}': {e}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
-                }
-                Connection::open(path)?
-            }
-            None => Connection::open_in_memory()?,
-        };
+        let db = open_sqlite_db(path, "taker state DB")?;
 
         db.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-            CREATE TABLE IF NOT EXISTS taker_rounds (
+            "CREATE TABLE IF NOT EXISTS taker_rounds (
                 round_id TEXT PRIMARY KEY,
                 hub_url TEXT NOT NULL,
                 mode TEXT NOT NULL,
@@ -236,6 +222,8 @@ impl TakerStore {
                 updated_at INTEGER NOT NULL,
                 spent_outpoints_json TEXT
             );
+            CREATE INDEX IF NOT EXISTS idx_taker_rounds_state
+                ON taker_rounds (state);
             CREATE TABLE IF NOT EXISTS incoming_sweeps (
                 round_id TEXT PRIMARY KEY,
                 hub_url TEXT NOT NULL,
@@ -245,23 +233,13 @@ impl TakerStore {
                 state TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_incoming_sweeps_state
+                ON incoming_sweeps (state);",
         )?;
 
         // Safe idempotent migration for databases created before `spent_outpoints_json` was added.
-        let has_spent_outpoints_col = {
-            let mut stmt = db.prepare("PRAGMA table_info(taker_rounds)")?;
-            let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
-            let mut found = false;
-            for col in cols {
-                if col? == "spent_outpoints_json" {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_spent_outpoints_col {
+        if !table_has_column(&db, "taker_rounds", "spent_outpoints_json")? {
             db.execute(
                 "ALTER TABLE taker_rounds ADD COLUMN spent_outpoints_json TEXT",
                 [],
@@ -318,7 +296,10 @@ impl TakerStore {
              FROM taker_rounds
              WHERE round_id = ?1",
         )?;
-        match stmt.query_row(params![round_id], read_round_row).optional()? {
+        match stmt
+            .query_row(params![round_id], read_round_row)
+            .optional()?
+        {
             Some(parsed) => Ok(Some(parsed?)),
             None => Ok(None),
         }
@@ -357,7 +338,10 @@ impl TakerStore {
 
     /// Persists an incoming Change-Sweep record in [`IncomingSweepState::Signing`] right before
     /// sending `SweepFinalizeRequest` so signed UTXOs cannot be double-spent across restarts.
-    pub(crate) fn insert_incoming_sweep(&self, sweep: &NewIncomingSweep<'_>) -> Result<(), CoreError> {
+    pub(crate) fn insert_incoming_sweep(
+        &self,
+        sweep: &NewIncomingSweep<'_>,
+    ) -> Result<(), CoreError> {
         let now = now_unix_i64();
         let spent_json = serialize_outpoints(sweep.spent_outpoints)?;
         self.db.execute(
@@ -484,7 +468,8 @@ impl TakerStore {
         self.db.execute(
             "UPDATE taker_rounds
              SET lock_id = ?1, lock_expiry = ?2, state = ?3, updated_at = ?4
-             WHERE round_id = ?5",
+             WHERE round_id = ?5
+               AND state NOT IN ('settled_paid', 'settled_refunded', 'abandoned')",
             params![
                 lock_id,
                 i64::from(lock_expiry),
@@ -506,7 +491,8 @@ impl TakerStore {
         self.db.execute(
             "UPDATE taker_rounds
              SET final_tx_hex = ?1, state = ?2, updated_at = ?3
-             WHERE round_id = ?4",
+             WHERE round_id = ?4
+               AND state NOT IN ('settled_paid', 'settled_refunded', 'abandoned')",
             params![
                 final_tx_hex,
                 TakerRoundState::Finalized.as_str(),
@@ -523,7 +509,8 @@ impl TakerStore {
         self.db.execute(
             "UPDATE taker_rounds
              SET state = ?1, last_error = NULL, updated_at = ?2
-             WHERE round_id = ?3",
+             WHERE round_id = ?3
+               AND state NOT IN ('settled_paid', 'settled_refunded', 'abandoned')",
             params![TakerRoundState::Broadcast.as_str(), now, round_id],
         )?;
         Ok(())
@@ -539,7 +526,8 @@ impl TakerStore {
         self.db.execute(
             "UPDATE taker_rounds
              SET state = ?1, last_error = COALESCE(?2, last_error), updated_at = ?3
-             WHERE round_id = ?4",
+             WHERE round_id = ?4
+               AND state NOT IN ('settled_paid', 'settled_refunded', 'abandoned')",
             params![
                 TakerRoundState::ConflictBroadcast.as_str(),
                 reason,
@@ -599,7 +587,9 @@ impl TakerStore {
     }
 }
 
-fn read_round_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PersistedTakerRound, CoreError>> {
+fn read_round_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<PersistedTakerRound, CoreError>> {
     let round_id: String = row.get(0)?;
     let hub_url: String = row.get(1)?;
     let mode_str: String = row.get(2)?;
@@ -625,10 +615,14 @@ fn read_round_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<PersistedT
             CoreError::Validation(format!("negative equal_sat in taker DB for '{round_id}'"))
         })?;
         let coinjoin_txid = Txid::from_str(&coinjoin_txid_str).map_err(|e| {
-            CoreError::Validation(format!("invalid coinjoin_txid in taker DB for '{round_id}': {e}"))
+            CoreError::Validation(format!(
+                "invalid coinjoin_txid in taker DB for '{round_id}': {e}"
+            ))
         })?;
         let conflict_txid = Txid::from_str(&conflict_txid_str).map_err(|e| {
-            CoreError::Validation(format!("invalid conflict_txid in taker DB for '{round_id}': {e}"))
+            CoreError::Validation(format!(
+                "invalid conflict_txid in taker DB for '{round_id}': {e}"
+            ))
         })?;
         let conflict_input_txid = Txid::from_str(&conflict_input_txid_str).map_err(|e| {
             CoreError::Validation(format!(
@@ -731,33 +725,6 @@ fn deserialize_outpoints(raw: &str, round_id: &str) -> Result<Vec<OutPoint>, Cor
     Ok(out)
 }
 
-fn round_mode_to_str(mode: RoundMode) -> &'static str {
-    match mode {
-        RoundMode::CoinJoin => "coin_join",
-        RoundMode::PayJoin => "pay_join",
-        RoundMode::ChangeSweep => "change_sweep",
-    }
-}
-
-fn round_mode_from_str(s: &str) -> Result<RoundMode, CoreError> {
-    match s {
-        "coin_join" => Ok(RoundMode::CoinJoin),
-        "pay_join" => Ok(RoundMode::PayJoin),
-        "change_sweep" => Ok(RoundMode::ChangeSweep),
-        other => Err(CoreError::Validation(format!(
-            "unknown round mode in taker state DB: '{other}'"
-        ))),
-    }
-}
-
-fn now_unix_i64() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    i64::try_from(secs).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,7 +797,12 @@ mod tests {
             assert_eq!(active[0].conflict_input, conflict_input);
 
             store.mark_broadcast("round-1").unwrap();
-            assert!(!store.get_round("round-1").unwrap().unwrap().state.is_interrupted());
+            assert!(!store
+                .get_round("round-1")
+                .unwrap()
+                .unwrap()
+                .state
+                .is_interrupted());
             assert_eq!(store.active_rounds().unwrap().len(), 1);
 
             store.mark_settled_paid("round-1").unwrap();
@@ -906,7 +878,10 @@ mod tests {
         let store = TakerStore::open(Some(&db_path)).expect("migrate legacy DB");
         let legacy = store.get_round("legacy-round").unwrap().unwrap();
         assert_eq!(legacy.spent_outpoints, vec![legacy_input]);
-        assert!(store.active_conflict_inputs().unwrap().contains(&legacy_input));
+        assert!(store
+            .active_conflict_inputs()
+            .unwrap()
+            .contains(&legacy_input));
 
         // Incoming sweep pins all its spent outpoints until settled.
         let sweep_op1 = OutPoint::new(Txid::from_byte_array([0x55; 32]), 0);

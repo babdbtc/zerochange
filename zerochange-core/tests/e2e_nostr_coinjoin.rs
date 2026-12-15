@@ -80,8 +80,7 @@ async fn spawn_nostr_maker_with_ecash(
         licash.wallet.receive(&mint).expect("maker receive ecash");
     }
     let service = Arc::new(
-        MakerService::open(licash.wallet.clone(), btc.clone(), config)
-            .expect("MakerService::open"),
+        MakerService::open(licash.wallet.clone(), btc.clone(), config).expect("MakerService::open"),
     );
 
     let keys = Keys::generate();
@@ -165,7 +164,8 @@ async fn nostr_discovery_and_changeless_coinjoin_3_makers() {
     for (idx, &amount) in maker_funds.iter().enumerate() {
         let id = format!("nostr-maker-{}", idx + 1);
         let cfg = default_maker_config(&id);
-        makers.push(spawn_nostr_maker(&hub, &sim, &relay_url, (idx + 110) as u8, cfg, amount).await);
+        makers
+            .push(spawn_nostr_maker(&hub, &sim, &relay_url, (idx + 110) as u8, cfg, amount).await);
     }
 
     let taker_nostr = build_nostr_client(None, &[relay_url], None, Duration::from_secs(5))
@@ -220,7 +220,11 @@ async fn nostr_discovery_and_changeless_coinjoin_3_makers() {
     };
 
     // Verify changeless structure: 4 equal outputs + 1 taker change (ZERO maker change outputs!).
-    assert_eq!(tx.output.len(), 5, "expected 4 equal + 1 taker change outputs");
+    assert_eq!(
+        tx.output.len(),
+        5,
+        "expected 4 equal + 1 taker change outputs"
+    );
     let equal_count = tx
         .output
         .iter()
@@ -260,7 +264,10 @@ async fn nostr_discovery_and_changeless_coinjoin_3_makers() {
             .expect("poll_settlements");
         assert_eq!(settled.len(), 1);
         assert_eq!(settled[0].settled, Some(Settled::Pay));
-        assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+        assert_eq!(
+            held_ecash(&maker.licash.wallet),
+            Msat::sats(expected_payout)
+        );
         assert_eq!(
             maker.service.available_headroom_sat(),
             maker.service.config().max_ecash_change_sat - expected_payout

@@ -2,26 +2,25 @@
 //! [`ChainSource`] and [`BitcoinWallet`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::CompactTarget;
-use bitcoin::psbt::PsbtSighashType;
 use bitcoin::secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
-use bitcoin::sighash::{EcdsaSighashType, SighashCache};
+use bitcoin::sighash::SighashCache;
 use bitcoin::{
     consensus, transaction, Address, Amount, Block, CompressedPublicKey, Network, OutPoint, Psbt,
-    PublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
+    ScriptBuf, Sequence, Transaction, TxIn, TxMerkleNode, TxOut, Txid, Witness,
 };
 use licash::chain::Checkpoint;
 use licash::spend::ChainProfile;
 use rand::RngCore as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::{BitcoinWallet, BtcError, ChainSource, ChainTip, WalletUtxo};
+use crate::util::{shared_secp_all, sign_p2wpkh_psbt_input};
+use crate::{BitcoinWallet, BoxFuture, BtcError, ChainSource, ChainTip, WalletUtxo};
 
 const REGTEST_BITS: u32 = 0x207f_ffff;
 const BLOCK_INTERVAL_SECS: u32 = 600;
@@ -68,14 +67,20 @@ pub struct SimChain {
 
 impl std::fmt::Debug for SimChain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let state = self.state.lock().expect("SimChain lock poisoned");
-        f.debug_struct("SimChain")
-            .field("profile", &state.profile)
-            .field("network", &state.network)
-            .field("height", &(state.blocks.len().saturating_sub(1)))
-            .field("utxos", &state.utxos.len())
-            .field("mempool", &state.mempool.len())
-            .finish()
+        match self.state.lock() {
+            Ok(state) => f
+                .debug_struct("SimChain")
+                .field("profile", &state.profile)
+                .field("network", &state.network)
+                .field("height", &(state.blocks.len().saturating_sub(1)))
+                .field("utxos", &state.utxos.len())
+                .field("mempool", &state.mempool.len())
+                .finish(),
+            Err(_) => f
+                .debug_struct("SimChain")
+                .field("state", &"<poisoned>")
+                .finish(),
+        }
     }
 }
 
@@ -178,7 +183,8 @@ impl SimChain {
         let script_pubkey = addr.script_pubkey();
 
         let mut state = self.state.lock().expect("SimChain lock poisoned");
-        let (_height, block) = mine_single_block(&mut state, Some((script_pubkey.clone(), amount_sat)));
+        let (_height, block) =
+            mine_single_block(&mut state, Some((script_pubkey.clone(), amount_sat)));
         let coinbase_txid = block.txdata[0].compute_txid();
         let outpoint = OutPoint::new(coinbase_txid, 0);
 
@@ -344,7 +350,8 @@ impl SimChain {
                 }
                 for (vout, txout) in m_tx.output.iter().enumerate() {
                     if !txout.script_pubkey.is_op_return() {
-                        post_mempool_utxos.insert(OutPoint::new(m_txid, vout as u32), txout.clone());
+                        post_mempool_utxos
+                            .insert(OutPoint::new(m_txid, vout as u32), txout.clone());
                     }
                 }
                 remaining_mempool.push(m_tx.clone());
@@ -412,21 +419,24 @@ impl SimChain {
     /// Snapshot of all spendable UTXOs (confirmed + unconfirmed) with their confirmation counts.
     fn wallet_utxos_matching(
         &self,
-        keys_by_script: &HashMap<ScriptBuf, (SecretKey, CompressedPublicKey)>,
+        pubkeys_by_script: &HashMap<ScriptBuf, CompressedPublicKey>,
         min_conf: u32,
-    ) -> Vec<WalletUtxo> {
-        let state = self.state.lock().expect("SimChain lock poisoned");
-        let tip_height = (state.blocks.len() - 1) as u32;
+    ) -> Result<Vec<WalletUtxo>, BtcError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| BtcError::Other("SimChain lock poisoned".into()))?;
+        let tip_height = (state.blocks.len().saturating_sub(1)) as u32;
         let mut out = Vec::new();
 
         for (outpoint, utxo) in &state.utxos {
             if state.mempool_spent.contains(outpoint) {
                 continue;
             }
-            let Some((_, pubkey)) = keys_by_script.get(&utxo.txout.script_pubkey) else {
+            let Some(pubkey) = pubkeys_by_script.get(&utxo.txout.script_pubkey) else {
                 continue;
             };
-            let confirmations = tip_height.saturating_sub(utxo.height) + 1;
+            let confirmations = tip_height.saturating_sub(utxo.height).saturating_add(1);
             if confirmations >= min_conf {
                 out.push(WalletUtxo {
                     outpoint: *outpoint,
@@ -443,7 +453,7 @@ impl SimChain {
                 if state.mempool_spent.contains(outpoint) {
                     continue;
                 }
-                let Some((_, pubkey)) = keys_by_script.get(&txout.script_pubkey) else {
+                let Some(pubkey) = pubkeys_by_script.get(&txout.script_pubkey) else {
                     continue;
                 };
                 out.push(WalletUtxo {
@@ -456,7 +466,7 @@ impl SimChain {
             }
         }
 
-        out
+        Ok(out)
     }
 }
 
@@ -490,22 +500,18 @@ fn mempool_tx_fee(state: &SimChainState, tx: &Transaction) -> Result<u64, BtcErr
 }
 
 fn validate_tx_for_mempool(state: &SimChainState, tx: &Transaction) -> Result<u64, BtcError> {
-    validate_tx_against(
-        tx,
-        |outpoint| {
-            if state.spent_outpoints.contains(&outpoint) || state.mempool_spent.contains(&outpoint)
-            {
-                return Err(BtcError::DoubleSpend(outpoint));
-            }
-            if let Some(u) = state.utxos.get(&outpoint) {
-                return Ok(u.txout.clone());
-            }
-            if let Some(txout) = state.mempool_utxos.get(&outpoint) {
-                return Ok(txout.clone());
-            }
-            Err(BtcError::MissingUtxo(outpoint))
-        },
-    )
+    validate_tx_against(tx, |outpoint| {
+        if state.spent_outpoints.contains(&outpoint) || state.mempool_spent.contains(&outpoint) {
+            return Err(BtcError::DoubleSpend(outpoint));
+        }
+        if let Some(u) = state.utxos.get(&outpoint) {
+            return Ok(u.txout.clone());
+        }
+        if let Some(txout) = state.mempool_utxos.get(&outpoint) {
+            return Ok(txout.clone());
+        }
+        Err(BtcError::MissingUtxo(outpoint))
+    })
 }
 
 fn validate_tx_against<F>(tx: &Transaction, mut lookup_prevout: F) -> Result<u64, BtcError>
@@ -605,11 +611,8 @@ where
     Ok(total_in - total_out)
 }
 
-fn mine_single_block(
-    state: &mut SimChainState,
-    funding: Option<(ScriptBuf, u64)>,
-) -> (u32, Block) {
-    state.mined_seq += 1;
+fn mine_single_block(state: &mut SimChainState, funding: Option<(ScriptBuf, u64)>) -> (u32, Block) {
+    state.mined_seq = state.mined_seq.wrapping_add(1);
     let new_height = state.blocks.len() as u32;
     let previous = state
         .blocks
@@ -706,7 +709,7 @@ fn mine_single_block(
             version: Version::from_consensus(0x2000_0000),
             prev_blockhash: previous.block_hash(),
             merkle_root: TxMerkleNode::all_zeros(),
-            time: previous.time + BLOCK_INTERVAL_SECS,
+            time: previous.time.wrapping_add(BLOCK_INTERVAL_SECS),
             bits: CompactTarget::from_consensus(REGTEST_BITS),
             nonce: 0,
         },
@@ -716,7 +719,7 @@ fn mine_single_block(
         .compute_merkle_root()
         .expect("block always has coinbase");
     while block.header.validate_pow(block.header.target()).is_err() {
-        block.header.nonce += 1;
+        block.header.nonce = block.header.nonce.wrapping_add(1);
     }
 
     state.blocks.push(block.clone());
@@ -737,16 +740,18 @@ pub struct SimWallet {
 
 impl std::fmt::Debug for SimWallet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let key_count = self
-            .state
-            .lock()
-            .expect("SimWallet lock poisoned")
-            .keys_by_script
-            .len();
-        f.debug_struct("SimWallet")
-            .field("name", &self.name)
-            .field("keys", &key_count)
-            .finish()
+        match self.state.lock() {
+            Ok(state) => f
+                .debug_struct("SimWallet")
+                .field("name", &self.name)
+                .field("keys", &state.keys_by_script.len())
+                .finish(),
+            Err(_) => f
+                .debug_struct("SimWallet")
+                .field("name", &self.name)
+                .field("keys", &"<poisoned>")
+                .finish(),
+        }
     }
 }
 
@@ -767,9 +772,9 @@ impl SimWallet {
     }
 
     fn generate_keypair(&self) -> (Address, CompressedPublicKey) {
-        let secp = Secp256k1::new();
+        let secp = shared_secp_all();
         let sk = generate_secret_key();
-        let secp_pk = SecpPublicKey::from_secret_key(&secp, &sk);
+        let secp_pk = SecpPublicKey::from_secret_key(secp, &sk);
         let compressed_pk = CompressedPublicKey(secp_pk);
         let address = Address::p2wpkh(&compressed_pk, self.chain.network());
         let spk = address.script_pubkey();
@@ -797,29 +802,30 @@ impl SimWallet {
         let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
         let mut signed = psbt.clone();
         if signed.inputs.len() != signed.unsigned_tx.input.len() {
-            return Err(BtcError::Psbt(
-                "PSBT input metadata length mismatch".into(),
-            ));
+            return Err(BtcError::Psbt("PSBT input metadata length mismatch".into()));
         }
 
         let keys_snapshot = self
             .state
             .lock()
-            .expect("SimWallet lock poisoned")
+            .map_err(|_| BtcError::Other("SimWallet lock poisoned".into()))?
             .keys_by_script
             .clone();
 
-        let secp = Secp256k1::signing_only();
         let mut sighash_cache = SighashCache::new(&psbt.unsigned_tx);
 
         for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
             let prevout = if let Some(utxo) = &signed.inputs[idx].witness_utxo {
                 Some(utxo.clone())
             } else if let Some(prev_tx) = &signed.inputs[idx].non_witness_utxo {
-                prev_tx
-                    .output
-                    .get(txin.previous_output.vout as usize)
-                    .cloned()
+                if prev_tx.compute_txid() == txin.previous_output.txid {
+                    prev_tx
+                        .output
+                        .get(txin.previous_output.vout as usize)
+                        .cloned()
+                } else {
+                    None
+                }
             } else {
                 self.chain.get_txout(txin.previous_output)
             };
@@ -839,51 +845,27 @@ impl SimWallet {
                 )));
             }
 
-            if !prevout.script_pubkey.is_p2wpkh() {
-                return Err(BtcError::Signing(format!(
-                    "input {idx} owned script is not P2WPKH"
-                )));
-            }
-
-            if let Some(ty) = signed.inputs[idx].sighash_type {
-                if ty != PsbtSighashType::from(EcdsaSighashType::All) {
-                    return Err(BtcError::Signing(format!(
-                        "refusing to sign input {idx} with non-SIGHASH_ALL sighash type {ty}"
-                    )));
-                }
-            }
-            let sighash_type = EcdsaSighashType::All;
-
-            let sighash = sighash_cache
-                .p2wpkh_signature_hash(idx, &prevout.script_pubkey, prevout.value, sighash_type)
-                .map_err(|e| BtcError::Signing(format!("input {idx} sighash error: {e}")))?;
-
-            let msg = Message::from_digest(sighash.to_byte_array());
-            let sig = secp.sign_ecdsa(&msg, sk);
-            let ecdsa_sig = bitcoin::ecdsa::Signature {
-                signature: sig,
-                sighash_type,
-            };
-
-            signed.inputs[idx]
-                .partial_sigs
-                .insert(PublicKey::from(*compressed_pk), ecdsa_sig);
-            if signed.inputs[idx].witness_utxo.is_none() {
-                signed.inputs[idx].witness_utxo = Some(prevout);
-            }
+            sign_p2wpkh_psbt_input(
+                &mut signed,
+                &mut sighash_cache,
+                idx,
+                prevout,
+                sk,
+                *compressed_pk,
+            )?;
         }
 
         Ok(signed)
     }
 
     /// Synchronously look up the 32-byte secret key for `outpoint` if owned by this wallet.
-    pub fn secret_key_for_outpoint_sync(&self, outpoint: OutPoint) -> Option<[u8; 32]> {
+    pub fn secret_key_for_outpoint_sync(&self, outpoint: OutPoint) -> Option<Zeroizing<[u8; 32]>> {
         let txout = self.chain.get_txout(outpoint)?;
-        let state = self.state.lock().expect("SimWallet lock poisoned");
+        let state = self.state.lock().ok()?;
         state
             .keys_by_script
             .get(&txout.script_pubkey)
-            .map(|(sk, _)| sk.secret_bytes())
+            .map(|(sk, _)| Zeroizing::new(sk.secret_bytes()))
     }
 }
 
@@ -893,6 +875,7 @@ fn generate_secret_key() -> SecretKey {
     loop {
         rng.fill_bytes(&mut bytes);
         if let Ok(sk) = SecretKey::from_slice(&bytes) {
+            bytes.zeroize();
             return sk;
         }
     }
@@ -903,49 +886,40 @@ impl ChainSource for SimChain {
         SimChain::network(self)
     }
 
-    fn tip(&self) -> Pin<Box<dyn Future<Output = Result<ChainTip, BtcError>> + Send + '_>> {
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
         Box::pin(async move { Ok(SimChain::tip(self)) })
     }
 
-    fn get_txout(
-        &self,
-        outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(async move { Ok(SimChain::get_txout(self, outpoint)) })
     }
 
     fn get_confirmed_txout(
         &self,
         outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(async move { Ok(SimChain::get_confirmed_txout(self, outpoint)) })
     }
 
-    fn broadcast(
-        &self,
-        tx: &Transaction,
-    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+    fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
         let tx = tx.clone();
         Box::pin(async move { SimChain::broadcast(self, &tx) })
     }
 
-    fn checkpoint(
-        &self,
-        height: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>> {
         Box::pin(async move { SimChain::checkpoint(self, height) })
     }
 
     fn estimate_feerate_sat_per_vb(
         &self,
         _conf_target: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         Box::pin(async move {
-            Ok(self
+            let state = self
                 .state
                 .lock()
-                .expect("SimChain lock poisoned")
-                .feerate_sat_per_vb)
+                .map_err(|_| BtcError::Other("SimChain lock poisoned".into()))?;
+            Ok(state.feerate_sat_per_vb)
         })
     }
 }
@@ -955,64 +929,54 @@ impl ChainSource for SimWallet {
         self.chain.network()
     }
 
-    fn tip(&self) -> Pin<Box<dyn Future<Output = Result<ChainTip, BtcError>> + Send + '_>> {
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
         Box::pin(async move { Ok(self.chain.tip()) })
     }
 
-    fn get_txout(
-        &self,
-        outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(async move { Ok(self.chain.get_txout(outpoint)) })
     }
 
     fn get_confirmed_txout(
         &self,
         outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         Box::pin(async move { Ok(self.chain.get_confirmed_txout(outpoint)) })
     }
 
-    fn broadcast(
-        &self,
-        tx: &Transaction,
-    ) -> Pin<Box<dyn Future<Output = Result<Txid, BtcError>> + Send + '_>> {
+    fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
         let tx = tx.clone();
         Box::pin(async move { self.chain.broadcast(&tx) })
     }
 
-    fn checkpoint(
-        &self,
-        height: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Checkpoint, BtcError>> + Send + '_>> {
+    fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>> {
         Box::pin(async move { self.chain.checkpoint(height) })
     }
 
     fn estimate_feerate_sat_per_vb(
         &self,
         conf_target: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<u64, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<u64, BtcError>> {
         self.chain.estimate_feerate_sat_per_vb(conf_target)
     }
 }
 
 impl BitcoinWallet for SimWallet {
-    fn list_unspent(
-        &self,
-        min_conf: u32,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<WalletUtxo>, BtcError>> + Send + '_>> {
+    fn list_unspent(&self, min_conf: u32) -> BoxFuture<'_, Result<Vec<WalletUtxo>, BtcError>> {
         Box::pin(async move {
-            let keys = self
+            let pubkeys: HashMap<ScriptBuf, CompressedPublicKey> = self
                 .state
                 .lock()
-                .expect("SimWallet lock poisoned")
+                .map_err(|_| BtcError::Other("SimWallet lock poisoned".into()))?
                 .keys_by_script
-                .clone();
-            Ok(self.chain.wallet_utxos_matching(&keys, min_conf))
+                .iter()
+                .map(|(spk, (_, pk))| (spk.clone(), *pk))
+                .collect();
+            self.chain.wallet_utxos_matching(&pubkeys, min_conf)
         })
     }
 
-    fn fresh_address(&self) -> Pin<Box<dyn Future<Output = Result<Address, BtcError>> + Send + '_>> {
+    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
         Box::pin(async move { Ok(self.new_address()) })
     }
 
@@ -1020,7 +984,7 @@ impl BitcoinWallet for SimWallet {
         &self,
         psbt: &Psbt,
         inputs_to_sign: &[OutPoint],
-    ) -> Pin<Box<dyn Future<Output = Result<Psbt, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Psbt, BtcError>> {
         let psbt = psbt.clone();
         let allowed = inputs_to_sign.to_vec();
         Box::pin(async move { self.sign_psbt_inputs_sync(&psbt, &allowed) })
@@ -1029,7 +993,7 @@ impl BitcoinWallet for SimWallet {
     fn secret_key_for_outpoint(
         &self,
         outpoint: OutPoint,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<[u8; 32]>, BtcError>> + Send + '_>> {
+    ) -> BoxFuture<'_, Result<Option<Zeroizing<[u8; 32]>>, BtcError>> {
         Box::pin(async move { Ok(self.secret_key_for_outpoint_sync(outpoint)) })
     }
 }
@@ -1038,18 +1002,26 @@ impl BitcoinWallet for SimWallet {
 /// and extract the signed [`Transaction`].
 pub fn finalize_p2wpkh_psbt(psbt: &Psbt) -> Result<Transaction, BtcError> {
     if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
-        return Err(BtcError::Psbt(
-            "PSBT input metadata length mismatch".into(),
-        ));
+        return Err(BtcError::Psbt("PSBT input metadata length mismatch".into()));
     }
     let mut tx = psbt.unsigned_tx.clone();
     for (idx, psbt_in) in psbt.inputs.iter().enumerate() {
         if let Some(witness) = &psbt_in.final_script_witness {
             tx.input[idx].witness = witness.clone();
-        } else if let Some((pk, sig)) = psbt_in.partial_sigs.iter().next() {
+        } else if psbt_in.partial_sigs.len() == 1 {
+            let (pk, sig) = psbt_in
+                .partial_sigs
+                .iter()
+                .next()
+                .expect("len checked == 1");
             let sig_bytes = sig.serialize();
             let pk_bytes = pk.to_bytes();
             tx.input[idx].witness = Witness::from_slice(&[&sig_bytes[..], &pk_bytes[..]]);
+        } else if psbt_in.partial_sigs.len() > 1 {
+            return Err(BtcError::Psbt(format!(
+                "input {idx} has {} partial signatures; expected 1 for P2WPKH",
+                psbt_in.partial_sigs.len()
+            )));
         } else {
             return Err(BtcError::Psbt(format!(
                 "input {idx} has neither final_script_witness nor partial_sigs"
@@ -1062,6 +1034,8 @@ pub fn finalize_p2wpkh_psbt(psbt: &Psbt) -> Result<Transaction, BtcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bitcoin::psbt::PsbtSighashType;
+    use bitcoin::sighash::EcdsaSighashType;
 
     fn build_unsigned_tx(inputs: &[OutPoint], outputs: &[(Address, u64)]) -> Transaction {
         Transaction {
@@ -1111,11 +1085,14 @@ mod tests {
             .await
             .unwrap()
             .expect("alice owns the funded outpoint");
-        assert_eq!(bob.secret_key_for_outpoint(utxo.outpoint).await.unwrap(), None);
+        assert_eq!(
+            bob.secret_key_for_outpoint(utxo.outpoint).await.unwrap(),
+            None
+        );
 
         // Derived pubkey from secret key matches UTXO's pubkey and script_pubkey.
         let secp = Secp256k1::new();
-        let sk = SecretKey::from_slice(&sk_bytes).unwrap();
+        let sk = SecretKey::from_slice(&*sk_bytes).unwrap();
         let derived_pk = CompressedPublicKey(SecpPublicKey::from_secret_key(&secp, &sk));
         assert_eq!(derived_pk, pk);
         assert_eq!(
@@ -1181,7 +1158,11 @@ mod tests {
         assert_eq!(chain.mempool_len(), 1);
 
         // Spent UTXOs are no longer unspent; unconfirmed outputs visible at min_conf=0 only.
-        assert!(alice.get_txout(alice_utxo.outpoint).await.unwrap().is_none());
+        assert!(alice
+            .get_txout(alice_utxo.outpoint)
+            .await
+            .unwrap()
+            .is_none());
         assert!(bob.get_txout(bob_utxo.outpoint).await.unwrap().is_none());
         assert!(alice.list_unspent(1).await.unwrap().is_empty());
         let alice_unconf = alice.list_unspent(0).await.unwrap();
@@ -1219,7 +1200,10 @@ mod tests {
         let unsigned1 = build_unsigned_tx(&[utxo.outpoint], &[(dest1.clone(), 99_000)]);
         let signed1 = finalize_p2wpkh_psbt(
             &alice
-                .sign_psbt_inputs(&Psbt::from_unsigned_tx(unsigned1).unwrap(), &[utxo.outpoint])
+                .sign_psbt_inputs(
+                    &Psbt::from_unsigned_tx(unsigned1).unwrap(),
+                    &[utxo.outpoint],
+                )
                 .await
                 .unwrap(),
         )
@@ -1321,7 +1305,10 @@ mod tests {
         // Requesting a height past the tip returns InvalidBlockHeight.
         assert!(matches!(
             chain.checkpoint(16),
-            Err(BtcError::InvalidBlockHeight { height: 16, tip: 15 })
+            Err(BtcError::InvalidBlockHeight {
+                height: 16,
+                tip: 15
+            })
         ));
     }
 
@@ -1363,7 +1350,10 @@ mod tests {
             .sign_psbt_inputs(&psbt, &[allowed_utxo.outpoint])
             .await
             .unwrap_err();
-        assert!(matches!(err, BtcError::Signing(_)), "unexpected error: {err}");
+        assert!(
+            matches!(err, BtcError::Signing(_)),
+            "unexpected error: {err}"
+        );
 
         // SplitBackend pairs SimChain (ChainSource) with SimWallet (BitcoinWallet).
         let split = crate::SplitBackend::new(chain.clone(), alice.clone());
@@ -1458,27 +1448,44 @@ mod tests {
         };
 
         // 1. Broadcast initial RBF-signaling tx (1,000 sat fee).
-        let tx1 = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest1.clone(), 99_000)]));
+        let tx1 = sign_single(build_unsigned_tx(
+            &[utxo.outpoint],
+            &[(dest1.clone(), 99_000)],
+        ));
         let txid1 = chain.broadcast(&tx1).unwrap();
         assert_eq!(chain.mempool_len(), 1);
 
         // Mempool-aware get_txout sees it spent, while get_confirmed_txout still sees it unspent.
         assert!(chain.get_txout(utxo.outpoint).is_none());
         assert!(chain.get_confirmed_txout(utxo.outpoint).is_some());
-        assert!(alice.get_confirmed_txout(utxo.outpoint).await.unwrap().is_some());
-        assert!(split.get_confirmed_txout(utxo.outpoint).await.unwrap().is_some());
+        assert!(alice
+            .get_confirmed_txout(utxo.outpoint)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(split
+            .get_confirmed_txout(utxo.outpoint)
+            .await
+            .unwrap()
+            .is_some());
         // Unconfirmed output of tx1 is NOT returned by get_confirmed_txout.
         let tx1_out = OutPoint::new(txid1, 0);
         assert!(chain.get_txout(tx1_out).is_some());
         assert!(chain.get_confirmed_txout(tx1_out).is_none());
 
         // 2. Conflicting tx with equal fee (1,000 sat) or lower fee (500 sat) is rejected.
-        let tx_equal = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 99_000)]));
+        let tx_equal = sign_single(build_unsigned_tx(
+            &[utxo.outpoint],
+            &[(dest2.clone(), 99_000)],
+        ));
         assert!(matches!(
             chain.broadcast(&tx_equal),
             Err(BtcError::DoubleSpend(op)) if op == utxo.outpoint
         ));
-        let tx_lower = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 99_500)]));
+        let tx_lower = sign_single(build_unsigned_tx(
+            &[utxo.outpoint],
+            &[(dest2.clone(), 99_500)],
+        ));
         assert!(matches!(
             chain.broadcast(&tx_lower),
             Err(BtcError::DoubleSpend(op)) if op == utxo.outpoint
@@ -1487,7 +1494,10 @@ mod tests {
         assert!(chain.get_txout(tx1_out).is_some());
 
         // 3. Conflicting tx with strictly higher fee (2,500 sat > 1,000 sat) replaces tx1 via RBF.
-        let tx_rbf = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest3.clone(), 97_500)]));
+        let tx_rbf = sign_single(build_unsigned_tx(
+            &[utxo.outpoint],
+            &[(dest3.clone(), 97_500)],
+        ));
         let txid_rbf = chain.broadcast(&tx_rbf).unwrap();
         assert_eq!(chain.mempool_len(), 1);
         assert!(chain.get_txout(tx1_out).is_none());
@@ -1502,7 +1512,11 @@ mod tests {
         // 4. Mining confirms the replacement tx and turns confirmed lookup of original input to None.
         chain.mine(1);
         assert!(chain.get_confirmed_txout(utxo.outpoint).is_none());
-        assert!(alice.get_confirmed_txout(utxo.outpoint).await.unwrap().is_none());
+        assert!(alice
+            .get_confirmed_txout(utxo.outpoint)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             chain.get_confirmed_txout(rbf_out).unwrap().value,
             Amount::from_sat(97_500)

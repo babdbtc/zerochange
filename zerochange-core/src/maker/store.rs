@@ -5,7 +5,6 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitcoin::{Address, Network, OutPoint, Txid};
 use licash::address::Address as LicashAddress;
@@ -13,9 +12,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use zerochange_proto::{RoundMode, UtxoRef};
 
+use crate::db_util::{
+    now_unix_i64, open_sqlite_db, round_mode_from_str, round_mode_to_str, table_has_column,
+};
 use crate::CoreError;
 
 use super::{ReservedRound, RoundStatus};
+
+/// Upper bound on retained PoDLE replay commitments in SQLite & RAM (prevents unbounded growth).
+const MAX_USED_PODLE: usize = 100_000;
 
 /// Lifecycle state of a persisted Maker outgoing Change-Sweep `tx-lock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,29 +140,15 @@ impl MakerStore {
     /// Opens (or creates in memory when `path` is `None`) the Maker SQLite state database
     /// and ensures required tables exist.
     pub(crate) fn open(path: Option<&Path>) -> Result<Self, CoreError> {
-        let db = match path {
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            CoreError::Other(format!(
-                                "failed to create state DB directory '{}': {e}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
-                }
-                Connection::open(path)?
-            }
-            None => Connection::open_in_memory()?,
-        };
+        let db = open_sqlite_db(path, "maker state DB")?;
 
         db.execute_batch(
-            "PRAGMA busy_timeout = 5000;
-            CREATE TABLE IF NOT EXISTS used_podle (
+            "CREATE TABLE IF NOT EXISTS used_podle (
                 commitment BLOB PRIMARY KEY,
                 created_at INTEGER NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_used_podle_created_at
+                ON used_podle (created_at);
             CREATE TABLE IF NOT EXISTS reserved_rounds (
                 round_id TEXT PRIMARY KEY,
                 mode TEXT NOT NULL,
@@ -191,24 +182,24 @@ impl MakerStore {
                 last_error TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
-            );",
+            );
+            CREATE INDEX IF NOT EXISTS idx_outgoing_sweeps_state
+                ON outgoing_sweeps (state);",
         )?;
 
         // Safe idempotent migrations for databases created before `podle_outpoint` /
         // `exact_output_count` were added.
-        if let Err(err) = db.execute("ALTER TABLE reserved_rounds ADD COLUMN podle_outpoint TEXT", [])
-        {
-            if !err.to_string().contains("duplicate column name") {
-                return Err(err.into());
-            }
+        if !table_has_column(&db, "reserved_rounds", "podle_outpoint")? {
+            db.execute(
+                "ALTER TABLE reserved_rounds ADD COLUMN podle_outpoint TEXT",
+                [],
+            )?;
         }
-        if let Err(err) = db.execute(
-            "ALTER TABLE reserved_rounds ADD COLUMN exact_output_count INTEGER",
-            [],
-        ) {
-            if !err.to_string().contains("duplicate column name") {
-                return Err(err.into());
-            }
+        if !table_has_column(&db, "reserved_rounds", "exact_output_count")? {
+            db.execute(
+                "ALTER TABLE reserved_rounds ADD COLUMN exact_output_count INTEGER",
+                [],
+            )?;
         }
 
         Ok(Self { db })
@@ -224,8 +215,12 @@ impl MakerStore {
     ) -> Result<LoadedMakerState, CoreError> {
         let mut used_podle_commitments = HashSet::new();
         {
-            let mut stmt = self.db.prepare("SELECT commitment FROM used_podle")?;
-            let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+            let mut stmt = self
+                .db
+                .prepare("SELECT commitment FROM used_podle ORDER BY created_at DESC LIMIT ?1")?;
+            let rows = stmt.query_map(params![MAX_USED_PODLE as i64], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
             for row in rows {
                 let blob = row?;
                 let commit: [u8; 32] = blob.as_slice().try_into().map_err(|_| {
@@ -331,7 +326,9 @@ impl MakerStore {
                 };
 
                 let equal_sat = u64::try_from(equal_sat_i64).map_err(|_| {
-                    CoreError::Validation(format!("negative equal_sat in state DB for '{round_id}'"))
+                    CoreError::Validation(format!(
+                        "negative equal_sat in state DB for '{round_id}'"
+                    ))
                 })?;
                 let excess_sat = u64::try_from(excess_sat_i64).map_err(|_| {
                     CoreError::Validation(format!(
@@ -355,9 +352,8 @@ impl MakerStore {
                         CoreError::Address(format!("state DB equal_address network: {e}"))
                     })?;
                 let licash_bytes = hex::decode(&licash_address_hex)?;
-                let licash_address = LicashAddress::from_bytes(&licash_bytes).map_err(|e| {
-                    CoreError::Validation(format!("state DB licash_address: {e}"))
-                })?;
+                let licash_address = LicashAddress::from_bytes(&licash_bytes)
+                    .map_err(|e| CoreError::Validation(format!("state DB licash_address: {e}")))?;
                 let podle_outpoint = match podle_outpoint_str {
                     Some(s) => Some(OutPoint::from_str(&s).map_err(|e| {
                         CoreError::Validation(format!(
@@ -436,15 +432,40 @@ impl MakerStore {
         exact_output_count: Option<usize>,
         now: u64,
     ) -> Result<(), rusqlite::Error> {
+        let to_i64 = |val: u64, col: usize| -> Result<i64, rusqlite::Error> {
+            i64::try_from(val).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(col, i64::MAX))
+        };
+        let equal_sat_i64 = to_i64(equal_sat, 2)?;
+        let excess_sat_i64 = to_i64(excess_sat, 6)?;
+        let fee_sat_i64 = to_i64(fee_sat, 7)?;
+        let expires_at_i64 = to_i64(expires_at, 9)?;
+        let now_i64 = to_i64(now, 1)?;
+        let exact_output_count_i64 = match exact_output_count {
+            Some(n) => Some(
+                i64::try_from(n)
+                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(11, i64::MAX))?,
+            ),
+            None => None,
+        };
+
         let tx = self.db.transaction()?;
         if let Some(commit) = podle_commitment {
             tx.execute(
                 "INSERT INTO used_podle (commitment, created_at) VALUES (?1, ?2)",
-                params![commit.as_slice(), i64::try_from(now).unwrap_or(i64::MAX)],
+                params![commit.as_slice(), now_i64],
+            )?;
+            // Keep table bounded by pruning oldest rows beyond `MAX_USED_PODLE`.
+            tx.execute(
+                "DELETE FROM used_podle
+                 WHERE rowid NOT IN (
+                     SELECT rowid FROM used_podle
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT ?1
+                 )",
+                params![MAX_USED_PODLE as i64],
             )?;
         }
         let podle_op_str = podle_outpoint.map(|op| op.to_string());
-        let exact_output_count_i64 = exact_output_count.and_then(|n| i64::try_from(n).ok());
         tx.execute(
             "INSERT INTO reserved_rounds (
                 round_id, mode, equal_sat, inputs_json, equal_address,
@@ -454,14 +475,14 @@ impl MakerStore {
             params![
                 round_id,
                 round_mode_to_str(mode),
-                i64::try_from(equal_sat).unwrap_or(i64::MAX),
+                equal_sat_i64,
                 inputs_json,
                 equal_address,
                 licash_address_hex,
-                i64::try_from(excess_sat).unwrap_or(i64::MAX),
-                i64::try_from(fee_sat).unwrap_or(i64::MAX),
+                excess_sat_i64,
+                fee_sat_i64,
                 abort_token,
-                i64::try_from(expires_at).unwrap_or(i64::MAX),
+                expires_at_i64,
                 podle_op_str,
                 exact_output_count_i64,
             ],
@@ -583,7 +604,7 @@ impl MakerStore {
         self.db.execute(
             "UPDATE outgoing_sweeps
              SET lock_id = ?1, lock_expiry = ?2, state = ?3, updated_at = ?4
-             WHERE round_id = ?5",
+             WHERE round_id = ?5 AND state IN ('locking', 'locked')",
             params![
                 lock_id,
                 i64::from(lock_expiry),
@@ -620,23 +641,25 @@ impl MakerStore {
         self.db.execute(
             "UPDATE outgoing_sweeps
              SET state = ?1, last_error = NULL, updated_at = ?2
-             WHERE round_id = ?3",
+             WHERE round_id = ?3 AND state IN ('finalized', 'broadcast')",
             params![OutgoingSweepState::Broadcast.as_str(), now, round_id],
         )?;
         Ok(())
     }
 
-    /// Marks the outgoing sweep [`OutgoingSweepState::ConflictBroadcast`] with an optional diagnostic reason.
+    /// Marks the outgoing sweep [`OutgoingSweepState::ConflictBroadcast`] iff it has not yet
+    /// reached a terminal state. Returns `Ok(true)` if updated.
     pub(crate) fn mark_conflict_broadcast(
         &self,
         round_id: &str,
         reason: Option<&str>,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, CoreError> {
         let now = now_unix_i64();
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE outgoing_sweeps
              SET state = ?1, last_error = COALESCE(?2, last_error), updated_at = ?3
-             WHERE round_id = ?4",
+             WHERE round_id = ?4
+               AND state NOT IN ('settled_paid', 'settled_refunded', 'abandoned')",
             params![
                 OutgoingSweepState::ConflictBroadcast.as_str(),
                 reason,
@@ -644,7 +667,7 @@ impl MakerStore {
                 round_id
             ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Marks the outgoing sweep terminally [`OutgoingSweepState::SettledPaid`].
@@ -678,7 +701,12 @@ impl MakerStore {
             "UPDATE outgoing_sweeps
              SET state = ?1, last_error = ?2, updated_at = ?3
              WHERE round_id = ?4",
-            params![OutgoingSweepState::Abandoned.as_str(), reason, now, round_id],
+            params![
+                OutgoingSweepState::Abandoned.as_str(),
+                reason,
+                now,
+                round_id
+            ],
         )?;
         Ok(())
     }
@@ -733,7 +761,10 @@ impl MakerStore {
     }
 
     /// Returns a single persisted outgoing sweep by `round_id`, if present.
-    pub(crate) fn get_sweep(&self, round_id: &str) -> Result<Option<OutgoingSweepRecord>, CoreError> {
+    pub(crate) fn get_sweep(
+        &self,
+        round_id: &str,
+    ) -> Result<Option<OutgoingSweepRecord>, CoreError> {
         let mut stmt = self.db.prepare(
             "SELECT round_id, payjoin_txid, conflict_txid, conflict_input_txid,
                     conflict_input_vout, conflict_tx_hex, psbt_base64, final_tx_hex,
@@ -742,7 +773,10 @@ impl MakerStore {
              FROM outgoing_sweeps
              WHERE round_id = ?1",
         )?;
-        match stmt.query_row(params![round_id], read_sweep_row).optional()? {
+        match stmt
+            .query_row(params![round_id], read_sweep_row)
+            .optional()?
+        {
             Some(parsed) => Ok(Some(parsed?)),
             None => Ok(None),
         }
@@ -832,33 +866,6 @@ fn read_sweep_row(
     Ok(parsed)
 }
 
-fn round_mode_to_str(mode: RoundMode) -> &'static str {
-    match mode {
-        RoundMode::CoinJoin => "coin_join",
-        RoundMode::PayJoin => "pay_join",
-        RoundMode::ChangeSweep => "change_sweep",
-    }
-}
-
-fn round_mode_from_str(s: &str) -> Result<RoundMode, CoreError> {
-    match s {
-        "coin_join" => Ok(RoundMode::CoinJoin),
-        "pay_join" => Ok(RoundMode::PayJoin),
-        "change_sweep" => Ok(RoundMode::ChangeSweep),
-        other => Err(CoreError::Validation(format!(
-            "unknown round mode in state DB: '{other}'"
-        ))),
-    }
-}
-
-fn now_unix_i64() -> i64 {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    i64::try_from(secs).unwrap_or(i64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,7 +943,10 @@ mod tests {
                 .load(Network::Regtest, &HashSet::new())
                 .expect("load store");
             assert!(loaded.reserved_outpoints.contains(&maker_op));
-            let r = loaded.reserved_rounds.get("sweep-1").expect("sweep-1 present");
+            let r = loaded
+                .reserved_rounds
+                .get("sweep-1")
+                .expect("sweep-1 present");
             assert_eq!(r.mode, RoundMode::ChangeSweep);
             assert_eq!(r.podle_outpoint, Some(podle_op));
             assert_eq!(r.exact_output_count, Some(2));
