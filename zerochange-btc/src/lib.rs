@@ -130,6 +130,14 @@ pub trait ChainSource: Send + Sync {
 
     fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>>;
 
+    /// Returns the confirmed unspent output at `outpoint` (ignoring unconfirmed mempool spends).
+    fn get_confirmed_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
+        self.get_txout(outpoint)
+    }
+
     fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>>;
 
     fn checkpoint(&self, height: u32) -> BoxFuture<'_, Result<Checkpoint, BtcError>>;
@@ -202,6 +210,13 @@ impl<C: ChainSource, W: Send + Sync> ChainSource for SplitBackend<C, W> {
 
     fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
         self.chain.get_txout(outpoint)
+    }
+
+    fn get_confirmed_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
+        self.chain.get_confirmed_txout(outpoint)
     }
 
     fn broadcast(&self, tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {

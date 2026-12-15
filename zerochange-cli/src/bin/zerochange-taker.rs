@@ -428,7 +428,47 @@ fn resolve_maker_transport(
     }
 }
 
+fn validate_lock_expiry_and_fees(
+    lock_expiry_blocks: u32,
+    miner_fee_sat: Option<u64>,
+    conflict_fee_sat: Option<u64>,
+) -> anyhow::Result<()> {
+    if lock_expiry_blocks < 2 {
+        bail!(
+            "--lock-expiry-blocks ({lock_expiry_blocks}) must be at least 2 because LiCash observes conflict transactions strictly inside (start, expiry)"
+        );
+    }
+    if let Some(0) = miner_fee_sat {
+        bail!(
+            "--miner-fee-sat must be at least 1 sat (omit --miner-fee-sat for dynamic feerate estimation)"
+        );
+    }
+    let min_conflict_fee = estimate_p2wpkh_tx_vbytes(1, 1);
+    if let Some(fee) = conflict_fee_sat {
+        if fee < min_conflict_fee {
+            bail!(
+                "--conflict-fee-sat ({fee}) is too low: conflict fee must be at least 1 sat/vB ({min_conflict_fee} sat for a 1-in 1-out P2WPKH conflict tx)"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl CoinjoinArgs {
+    fn validate(&self) -> anyhow::Result<()> {
+        validate_lock_expiry_and_fees(
+            self.lock_expiry_blocks,
+            self.miner_fee_sat,
+            self.conflict_fee_sat,
+        )?;
+        if let Some(p) = self.payment_sat {
+            if self.mode != CliRoundMode::Payjoin && p != self.equal_sat {
+                bail!("--payment-sat differing from --equal-sat requires --mode payjoin");
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_transport(&self) -> anyhow::Result<CoinjoinTransport> {
         resolve_maker_transport(
             &self.makers,
@@ -441,6 +481,16 @@ impl CoinjoinArgs {
 }
 
 impl PayArgs {
+    fn validate(&self) -> anyhow::Result<()> {
+        // `TakerClient::run_payjoin` additionally enforces the exact script-aware `>= 1 sat/vB`
+        // minimum for explicit `--miner-fee-sat` once inputs and recipient script are known.
+        validate_lock_expiry_and_fees(
+            self.lock_expiry_blocks,
+            self.miner_fee_sat,
+            self.conflict_fee_sat,
+        )
+    }
+
     fn resolve_transport(&self) -> anyhow::Result<CoinjoinTransport> {
         resolve_maker_transport(
             &self.makers,
@@ -878,6 +928,7 @@ async fn run_offers(args: OffersArgs) -> anyhow::Result<()> {
 
 async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     let (btc_network, chain_profile) = parse_network(&args.network)?;
+    args.validate()?;
     let transport = args.resolve_transport()?;
 
     let recipient_address = match &args.recipient {
@@ -927,26 +978,9 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     btc.sync().await?;
     let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
 
-    if let Some(p) = args.payment_sat {
-        if args.mode != CliRoundMode::Payjoin && p != args.equal_sat {
-            bail!("--payment-sat differing from --equal-sat requires --mode payjoin");
-        }
-    }
-
-    let miner_fee_sat = match args.miner_fee_sat {
-        Some(fee) => fee,
-        None => {
-            let feerate = btc
-                .estimate_feerate_sat_per_vb(3)
-                .await
-                .context("failed to estimate confirmation feerate for CoinJoin miner fee")?;
-            let vbytes = estimate_p2wpkh_tx_vbytes(
-                args.min_makers.saturating_add(1),
-                args.min_makers.saturating_add(2),
-            );
-            feerate.saturating_mul(vbytes)
-        }
-    };
+    // Pass `0` when `--miner-fee-sat` is omitted so `TakerClient::run_round` computes exact
+    // post-fill dynamic vbytes across all joined Makers and Taker inputs.
+    let miner_fee_sat = args.miner_fee_sat.unwrap_or(0);
     let conflict_fee_sat = match args.conflict_fee_sat {
         Some(fee) => fee,
         None => {
@@ -1105,6 +1139,7 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
 
 async fn run_pay(args: PayArgs) -> anyhow::Result<()> {
     let (btc_network, chain_profile) = parse_network(&args.network)?;
+    args.validate()?;
     let transport = args.resolve_transport()?;
 
     let recipient_address = Address::from_str(&args.recipient)
@@ -2059,5 +2094,142 @@ mod tests {
             }
             other => panic!("expected Pay subcommand, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn validate_coinjoin_and_pay_lock_expiry_and_fee_args() {
+        let min_conflict_fee = estimate_p2wpkh_tx_vbytes(1, 1);
+        assert_eq!(min_conflict_fee, 110);
+
+        let parse_coinjoin = |extra: &[&str]| -> Box<CoinjoinArgs> {
+            let mut argv = vec![
+                "zerochange-taker",
+                "coinjoin",
+                "--wallet",
+                "/tmp/taker.sqlite",
+                "--hub",
+                "https://hub.example",
+                "--rpc-url",
+                "http://127.0.0.1:18443",
+                "--equal-sat",
+                "250000",
+                "--makers",
+                "http://127.0.0.1:9101",
+            ];
+            argv.extend_from_slice(extra);
+            match TakerCli::try_parse_from(argv).unwrap().command {
+                TakerCommand::Coinjoin(args) => args,
+                other => panic!("expected Coinjoin subcommand, got {other:?}"),
+            }
+        };
+
+        let parse_pay = |extra: &[&str]| -> Box<PayArgs> {
+            let mut argv = vec![
+                "zerochange-taker",
+                "pay",
+                "--wallet",
+                "/tmp/taker.sqlite",
+                "--hub",
+                "https://hub.example",
+                "--rpc-url",
+                "http://127.0.0.1:18443",
+                "--recipient",
+                "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx",
+                "--amount-sat",
+                "150000",
+                "--makers",
+                "http://127.0.0.1:9101",
+            ];
+            argv.extend_from_slice(extra);
+            match TakerCli::try_parse_from(argv).unwrap().command {
+                TakerCommand::Pay(args) => args,
+                other => panic!("expected Pay subcommand, got {other:?}"),
+            }
+        };
+
+        // Defaults and exact minimum boundary values pass validation.
+        assert!(parse_coinjoin(&[]).validate().is_ok());
+        assert!(parse_pay(&[]).validate().is_ok());
+        assert!(parse_coinjoin(&[
+            "--lock-expiry-blocks",
+            "2",
+            "--conflict-fee-sat",
+            "110",
+            "--miner-fee-sat",
+            "1",
+        ])
+        .validate()
+        .is_ok());
+        assert!(parse_pay(&[
+            "--lock-expiry-blocks",
+            "2",
+            "--conflict-fee-sat",
+            "110",
+            "--miner-fee-sat",
+            "1",
+        ])
+        .validate()
+        .is_ok());
+
+        // --lock-expiry-blocks < 2 is rejected on both coinjoin and pay.
+        for bad_expiry in ["0", "1"] {
+            let cj_err = parse_coinjoin(&["--lock-expiry-blocks", bad_expiry])
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                cj_err.contains("--lock-expiry-blocks") && cj_err.contains("(start, expiry)"),
+                "unexpected coinjoin expiry error: {cj_err}"
+            );
+
+            let pay_err = parse_pay(&["--lock-expiry-blocks", bad_expiry])
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                pay_err.contains("--lock-expiry-blocks") && pay_err.contains("(start, expiry)"),
+                "unexpected pay expiry error: {pay_err}"
+            );
+        }
+
+        // --conflict-fee-sat < 110 is rejected on both coinjoin and pay.
+        for bad_conflict_fee in ["0", "109"] {
+            let cj_err = parse_coinjoin(&["--conflict-fee-sat", bad_conflict_fee])
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                cj_err.contains("conflict fee must be at least 1 sat/vB"),
+                "unexpected coinjoin conflict fee error: {cj_err}"
+            );
+
+            let pay_err = parse_pay(&["--conflict-fee-sat", bad_conflict_fee])
+                .validate()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                pay_err.contains("conflict fee must be at least 1 sat/vB"),
+                "unexpected pay conflict fee error: {pay_err}"
+            );
+        }
+
+        // --miner-fee-sat 0 is rejected on both coinjoin and pay.
+        let cj_err = parse_coinjoin(&["--miner-fee-sat", "0"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            cj_err.contains("--miner-fee-sat"),
+            "unexpected coinjoin miner fee error: {cj_err}"
+        );
+
+        let pay_err = parse_pay(&["--miner-fee-sat", "0"])
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pay_err.contains("--miner-fee-sat"),
+            "unexpected pay miner fee error: {pay_err}"
+        );
     }
 }

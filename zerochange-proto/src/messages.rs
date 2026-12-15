@@ -12,7 +12,7 @@ use crate::podle::PodleProof;
 /// Replaceable Nostr event kind for publishing [`MakerOffer`] advertisements.
 pub const NOSTR_OFFER_KIND: u16 = 38340;
 
-/// Standard Bitcoin P2WPKH dust threshold in satoshis.
+/// Conservative Bitcoin dust floor in satoshis (P2PKH threshold; above P2WPKH 294, P2TR 330, and P2SH 540 sat).
 pub const DUST_LIMIT_SAT: u64 = 546;
 
 /// Errors returned by ZeroChange protocol validation, cryptography, and PSBT helpers.
@@ -205,7 +205,11 @@ pub struct MakerFillResponse {
 }
 
 impl MakerFillResponse {
-    /// Returns the total off-chain LiCash `tx-lock` payout (`excess_sat + fee_sat`) in satoshis.
+    /// Returns the total off-chain LiCash `tx-lock` payout (`excess_sat + fee_sat`) in satoshis
+    /// for incoming Taker-to-Maker modes ([`RoundMode::CoinJoin`] and TopUp [`RoundMode::PayJoin`]).
+    ///
+    /// Does **not** apply to [`RoundMode::ChangeSweep`], where the Maker pays the Taker
+    /// `excess_sat - fee_sat` off-chain.
     pub fn total_payout_sat(&self) -> u64 {
         self.excess_sat.saturating_add(self.fee_sat)
     }

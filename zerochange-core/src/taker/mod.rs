@@ -11,15 +11,18 @@ use std::sync::{Arc, Mutex};
 
 use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use bitcoin::hashes::Hash as _;
-use bitcoin::{Address, OutPoint, Psbt, Transaction, Txid};
-use licash_wallet::{Lock, LockState, Msat, Transport, TxExpected, TxLockTerms, TxOwed, Wallet};
+use bitcoin::{Address, OutPoint, Psbt, Script, ScriptBuf, Transaction, Txid};
+use licash_wallet::{
+    Lock, LockState, Msat, Transport, TxExpected, TxHandover, TxLockTerms, TxOwed, Wallet,
+};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use uuid::Uuid;
-use zerochange_btc::{BitcoinBackend, WalletUtxo};
+use zerochange_btc::{BitcoinBackend, BtcError, WalletUtxo};
 use zerochange_proto::{
     build_changeless_coinjoin, build_conflict_tx, build_zero_change_payjoin,
-    estimate_p2wpkh_tx_vbytes, merge_and_finalize_p2wpkh_psbt, psbt_from_base64, psbt_to_base64,
+    estimate_p2wpkh_tx_vbytes, estimate_p2wpkh_tx_vbytes_for_outputs,
+    merge_and_finalize_p2wpkh_psbt, psbt_from_base64, psbt_to_base64, verify_finalized_p2wpkh_tx,
     AbortRequest, FillRequest, MakerContribution, MakerFillResponse, MakerOffer, PayJoinDirection,
     PodleProof, RoundMode, SignRequest, SignResponse, SweepFinalizeRequest, SweepLockRequest,
     TakerContribution, UtxoRef, DUST_LIMIT_SAT, MAX_MAKERS_PER_ROUND,
@@ -28,8 +31,10 @@ use zerochange_proto::{
 use crate::transport::{MakerTransport, PeerOffer, RoundSession};
 use crate::CoreError;
 
-use store::NewTakerRound;
-pub use store::{PersistedTakerRound, TakerRoundState, TakerStore};
+use store::{NewIncomingSweep, NewTakerRound};
+pub use store::{
+    IncomingSweepState, PersistedIncomingSweep, PersistedTakerRound, TakerRoundState, TakerStore,
+};
 
 /// Transport-agnostic configuration for executing a single ZeroChange round as Taker.
 #[derive(Debug, Clone)]
@@ -205,19 +210,58 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
 
     /// Polls all unsettled owed LiCash `tx-lock`s (e.g., incoming ecash payouts from
     /// [`PayJoinDirection::ChangeSweep`] rounds) and returns every newly settled [`TxOwed`].
+    ///
+    /// Per-lock polling failures are isolated and logged so one unreachable hub does not prevent
+    /// other owed locks from settling. Any persisted incoming Change-Sweep records whose lock has
+    /// settled (or is no longer unsettled) are marked terminally settled to release their UTXOs.
     pub async fn poll_owed_locks(&self) -> Result<Vec<TxOwed>, CoreError> {
         let owed_list = self.wallet.owed_tx_locks()?;
         let mut newly_settled = Vec::new();
+        let mut settled_ids = HashSet::new();
+        let mut unsettled_ids = HashSet::new();
+
         for owed in owed_list {
             if owed.settled.is_some() {
+                settled_ids.insert(owed.id);
                 continue;
             }
-            let updated = self.wallet.follow_owed_tx_lock(&owed.id).await?;
-            if updated.settled.is_some() {
-                newly_settled.push(updated);
+            match self.wallet.follow_owed_tx_lock(&owed.id).await {
+                Ok(updated) => {
+                    if updated.settled.is_some() {
+                        settled_ids.insert(updated.id.clone());
+                        newly_settled.push(updated);
+                    } else {
+                        unsettled_ids.insert(updated.id);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        lock_id = %owed.id,
+                        hub = %owed.hub,
+                        %err,
+                        "failed to poll owed tx-lock; continuing with remaining locks"
+                    );
+                    unsettled_ids.insert(owed.id);
+                }
             }
         }
+
+        let store = self.store.lock().expect("TakerStore lock poisoned");
+        for sweep in store.active_incoming_sweeps()? {
+            if settled_ids.contains(&sweep.lock_id) || !unsettled_ids.contains(&sweep.lock_id) {
+                store.mark_incoming_sweep_settled(&sweep.round_id)?;
+            }
+        }
+
         Ok(newly_settled)
+    }
+
+    /// Lists all non-terminal persisted incoming Change-Sweep records, ordered oldest-first.
+    pub fn active_incoming_sweeps(&self) -> Result<Vec<PersistedIncomingSweep>, CoreError> {
+        self.store
+            .lock()
+            .expect("TakerStore lock poisoned")
+            .active_incoming_sweeps()
     }
 
     /// Lists all persisted Taker rounds (active and terminal), ordered newest-first.
@@ -269,6 +313,41 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         for round in active {
             reports.push(self.recover_single_round(round).await?);
         }
+
+        let active_sweeps = self.active_incoming_sweeps()?;
+        if !active_sweeps.is_empty() {
+            let owed_by_id: HashMap<String, TxOwed> = self
+                .wallet
+                .owed_tx_locks()?
+                .into_iter()
+                .map(|o| (o.id.clone(), o))
+                .collect();
+            for sweep in active_sweeps {
+                let settled = match owed_by_id.get(&sweep.lock_id) {
+                    None => true,
+                    Some(owed) if owed.settled.is_some() => true,
+                    Some(owed) => match self.wallet.follow_owed_tx_lock(&owed.id).await {
+                        Ok(updated) => updated.settled.is_some(),
+                        Err(err) => {
+                            tracing::warn!(
+                                round_id = %sweep.round_id,
+                                lock_id = %sweep.lock_id,
+                                %err,
+                                "failed to follow incoming sweep owed tx-lock during recovery"
+                            );
+                            false
+                        }
+                    },
+                };
+                if settled {
+                    self.store
+                        .lock()
+                        .expect("TakerStore lock poisoned")
+                        .mark_incoming_sweep_settled(&sweep.round_id)?;
+                }
+            }
+        }
+
         Ok(reports)
     }
 
@@ -641,6 +720,12 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 config.min_makers
             )));
         }
+        if config.lock_expiry_blocks < 2 {
+            return Err(CoreError::Validation(format!(
+                "lock_expiry_blocks ({}) must be >= 2 for a non-empty conflict-sighting window",
+                config.lock_expiry_blocks
+            )));
+        }
 
         let round_id = Uuid::new_v4().to_string();
         let session = Arc::new(transport.start_session().await?);
@@ -673,6 +758,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                     && config.equal_sat >= entry.offer.min_equal_sat
                     && config.equal_sat <= entry.offer.max_equal_sat
                     && entry.offer.max_ecash_change_sat > 0
+                    && entry.offer.max_expiry_blocks >= config.lock_expiry_blocks
             })
             .collect();
 
@@ -768,6 +854,14 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             });
         }
 
+        let taker_owned_outpoints: HashSet<OutPoint> = self
+            .btc
+            .list_unspent(0)
+            .await?
+            .into_iter()
+            .map(|u| u.outpoint)
+            .collect();
+
         let mut valid_fills: Vec<(usize, MT::Peer, MakerContribution, String)> = Vec::new();
         let mut extra_aborts: Vec<(MT::Peer, String)> = Vec::new();
 
@@ -786,7 +880,31 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                         network,
                     ) {
                         Ok(contrib) => {
-                            valid_fills.push((idx, candidate.peer.clone(), contrib, abort_token));
+                            match self
+                                .verify_maker_inputs_onchain(
+                                    &peer_label,
+                                    &contrib.inputs,
+                                    &taker_owned_outpoints,
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    valid_fills.push((
+                                        idx,
+                                        candidate.peer.clone(),
+                                        contrib,
+                                        abort_token,
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        maker = %peer_label,
+                                        %err,
+                                        "rejecting maker fill with unverified on-chain inputs"
+                                    );
+                                    extra_aborts.push((candidate.peer.clone(), abort_token));
+                                }
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -850,42 +968,8 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             });
         }
 
-        // Finish selecting Taker inputs now that Makers' excess is known.
-        let sum_excess: u64 = filled
-            .iter()
-            .try_fold(0u64, |acc, (_, m, _)| acc.checked_add(m.excess_sat))
-            .ok_or_else(|| CoreError::Validation("maker excess sum overflow".into()))?;
-        let taker_output_sat = config.payment_sat.unwrap_or(config.equal_sat);
-        let required_taker_side = taker_output_sat
-            .checked_add(config.miner_fee_sat)
-            .ok_or_else(|| {
-                CoreError::Validation("taker_output_sat + miner_fee_sat overflow".into())
-            })?;
-
-        let mut selected_taker = vec![first_utxo];
-        let mut sum_taker_in = selected_taker[0].amount_sat;
-        for utxo in utxos {
-            if sum_taker_in.saturating_add(sum_excess) >= required_taker_side {
-                break;
-            }
-            sum_taker_in = sum_taker_in.saturating_add(utxo.amount_sat);
-            selected_taker.push(utxo);
-        }
-
-        if sum_taker_in.saturating_add(sum_excess) < required_taker_side {
-            abort_makers(
-                session,
-                &filled_abort_targets,
-                round_id,
-                "insufficient taker liquidity",
-            )
-            .await;
-            return Err(CoreError::InsufficientLiquidity(format!(
-                "taker inputs ({sum_taker_in} sat) + maker excess ({sum_excess} sat) < required ({required_taker_side} sat)"
-            )));
-        }
-
-        // 5. Build changeless CoinJoin PSBT and pre-sign the conflict transaction BEFORE locking ecash.
+        // 5. Determine Taker output addresses, compute exact dynamic miner fee if `miner_fee_sat == 0`,
+        //    select Taker inputs, build changeless CoinJoin PSBT, and pre-sign conflict tx.
         let taker_equal_address = match &config.recipient_address {
             Some(addr) => addr.clone(),
             None => match self.btc.fresh_address().await {
@@ -911,6 +995,62 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             }
         };
 
+        let sum_excess: u64 = filled
+            .iter()
+            .try_fold(0u64, |acc, (_, m, _)| acc.checked_add(m.excess_sat))
+            .ok_or_else(|| CoreError::Validation("maker excess sum overflow".into()))?;
+        let taker_output_sat = config.payment_sat.unwrap_or(config.equal_sat);
+        let dynamic_feerate = if config.miner_fee_sat == 0 {
+            match self.btc.estimate_feerate_sat_per_vb(3).await {
+                Ok(rate) => Some(rate.max(1)),
+                Err(err) => {
+                    abort_makers(
+                        session,
+                        &filled_abort_targets,
+                        round_id,
+                        "feerate estimation error",
+                    )
+                    .await;
+                    return Err(err.into());
+                }
+            }
+        } else {
+            None
+        };
+
+        let maker_input_count: usize = filled.iter().map(|(_, m, _)| m.inputs.len()).sum();
+        let maker_output_spks: Vec<ScriptBuf> = filled
+            .iter()
+            .map(|(_, m, _)| m.equal_address.script_pubkey())
+            .collect();
+        let taker_equal_spk = taker_equal_address.script_pubkey();
+        let taker_change_spk = taker_change_address.script_pubkey();
+
+        let (selected_taker, effective_miner_fee_input) = match select_coinjoin_taker_inputs_and_fee(
+            first_utxo,
+            utxos,
+            sum_excess,
+            taker_output_sat,
+            config.miner_fee_sat,
+            dynamic_feerate,
+            maker_input_count,
+            &maker_output_spks,
+            taker_equal_spk.as_script(),
+            taker_change_spk.as_script(),
+        ) {
+            Ok(selected) => selected,
+            Err(err) => {
+                abort_makers(
+                    session,
+                    &filled_abort_targets,
+                    round_id,
+                    "insufficient taker liquidity",
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
         let taker_outpoints: Vec<OutPoint> = selected_taker.iter().map(|u| u.outpoint).collect();
         let taker_inputs: Vec<UtxoRef> = selected_taker.iter().map(wallet_utxo_to_ref).collect();
         let taker_contrib = TakerContribution {
@@ -925,7 +1065,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         let built = match build_changeless_coinjoin(
             config.mode,
             config.equal_sat,
-            config.miner_fee_sat,
+            effective_miner_fee_input,
             &taker_contrib,
             &maker_contribs,
         ) {
@@ -995,6 +1135,34 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
 
         let expiry = locks.height.saturating_add(config.lock_expiry_blocks);
         let depth = config.min_depth.max(locks.tx_depth());
+        let latest_expiry = match locks.latest_expiry(depth) {
+            Ok(max) => max,
+            Err(p) => {
+                abort_makers(
+                    session,
+                    &filled_abort_targets,
+                    round_id,
+                    "invalid hub lock terms",
+                )
+                .await;
+                return Err(CoreError::Validation(format!(
+                    "hub '{}' advertised invalid lock terms: {p}",
+                    config.hub_url
+                )));
+            }
+        };
+        if expiry > latest_expiry {
+            abort_makers(
+                session,
+                &filled_abort_targets,
+                round_id,
+                "lock expiry exceeds hub latest_expiry",
+            )
+            .await;
+            return Err(CoreError::Validation(format!(
+                "computed lock expiry ({expiry}) exceeds hub latest_expiry ({latest_expiry}) for depth {depth}"
+            )));
+        }
         let terms = TxLockTerms {
             start: None,
             expiry: Some(expiry),
@@ -1015,6 +1183,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 coinjoin_txid: built.txid,
                 conflict_txid,
                 conflict_input: taker_outpoints[0],
+                spent_outpoints: &taker_outpoints,
                 conflict_tx_hex: &conflict_tx_hex,
                 lock_expiry: expiry,
                 min_depth: depth,
@@ -1320,6 +1489,12 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 config.payment_sat
             )));
         }
+        if config.lock_expiry_blocks < 2 {
+            return Err(CoreError::Validation(format!(
+                "lock_expiry_blocks ({}) must be >= 2 for a non-empty conflict-sighting window",
+                config.lock_expiry_blocks
+            )));
+        }
         let network = self.btc.network();
         if !config
             .recipient_address
@@ -1330,6 +1505,23 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 "recipient_address '{}' is not valid for network {network}",
                 config.recipient_address
             )));
+        }
+        let recipient_spk = config.recipient_address.script_pubkey();
+        if let Some(explicit_miner_fee) = config.miner_fee_sat {
+            let min_miner_fee = payjoin_tx_vbytes(1, recipient_spk.as_script());
+            if explicit_miner_fee < min_miner_fee {
+                return Err(CoreError::Validation(format!(
+                    "miner_fee_sat ({explicit_miner_fee}) is below 1 sat/vB minimum ({min_miner_fee} sat)"
+                )));
+            }
+        }
+        if let Some(explicit_conflict_fee) = config.conflict_fee_sat {
+            let min_conflict_fee = estimate_p2wpkh_tx_vbytes(1, 1);
+            if explicit_conflict_fee < min_conflict_fee {
+                return Err(CoreError::Validation(format!(
+                    "conflict_fee_sat ({explicit_conflict_fee}) is below 1 sat/vB minimum ({min_conflict_fee} sat)"
+                )));
+            }
         }
 
         let session = Arc::new(transport.start_session().await?);
@@ -1348,6 +1540,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
     ) -> Result<PayJoinOutcome, CoreError> {
         let target_hub = config.hub_url.trim_end_matches('/');
         let network_name = self.wallet.network().name();
+        let recipient_spk = config.recipient_address.script_pubkey();
 
         // 1. Discover Maker offers matching normalized hub URL and Bitcoin network.
         let offers: Vec<PeerOffer<MT::Peer>> = transport
@@ -1403,15 +1596,70 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             payjoin_feerate,
             conflict_fee_sat,
             available_ecash_sat,
+            recipient_spk.as_script(),
+            config.lock_expiry_blocks,
+            config.min_depth,
             &utxos,
             &offers,
         )?;
 
         match plan {
             SelectedPayJoinPlan::ChangeSweep(candidate) => {
-                self.execute_change_sweep(session, config, candidate).await
+                validate_explicit_payjoin_miner_fee(
+                    config.miner_fee_sat,
+                    candidate.taker_utxos.len(),
+                    recipient_spk.as_script(),
+                )?;
+                match self
+                    .execute_change_sweep(session, config, candidate)
+                    .await
+                {
+                    Ok(outcome) => Ok(outcome),
+                    Err(ChangeSweepError::AfterSigning(err)) => Err(err),
+                    Err(ChangeSweepError::BeforeSigning(sweep_err)) => {
+                        if config.direction == PayJoinDirectionPreference::Auto {
+                            if let Some(selection) = select_top_up_candidate(
+                                config.payment_sat,
+                                config.miner_fee_sat,
+                                payjoin_feerate,
+                                conflict_fee_sat,
+                                available_ecash_sat,
+                                recipient_spk.as_script(),
+                                config.lock_expiry_blocks,
+                                &utxos,
+                                &offers,
+                            )
+                            .filter(|s| !s.candidate.makers.is_empty())
+                            {
+                                validate_explicit_payjoin_miner_fee(
+                                    config.miner_fee_sat,
+                                    selection.candidate.taker_utxos.len(),
+                                    recipient_spk.as_script(),
+                                )?;
+                                tracing::warn!(
+                                    %sweep_err,
+                                    "change_sweep failed before signing in Auto mode; falling back to top_up"
+                                );
+                                return self
+                                    .execute_top_up(
+                                        session,
+                                        config,
+                                        conflict_fee_sat,
+                                        selection.candidate,
+                                    )
+                                    .await;
+                            }
+                        }
+                        Err(sweep_err)
+                    }
+                }
             }
             SelectedPayJoinPlan::TopUp(candidate) => {
+                validate_explicit_payjoin_miner_fee(
+                    config.miner_fee_sat,
+                    candidate.taker_utxos.len(),
+                    recipient_spk.as_script(),
+                )?;
                 self.execute_top_up(session, config, conflict_fee_sat, candidate)
                     .await
             }
@@ -1436,25 +1684,86 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         }
     }
 
+    async fn verify_maker_inputs_onchain(
+        &self,
+        peer_label: &str,
+        maker_inputs: &[UtxoRef],
+        taker_owned_outpoints: &HashSet<OutPoint>,
+    ) -> Result<(), CoreError> {
+        for utxo in maker_inputs {
+            let op = utxo.to_outpoint()?;
+            if taker_owned_outpoints.contains(&op) {
+                return Err(CoreError::MakerError {
+                    url: peer_label.to_string(),
+                    status: None,
+                    message: format!("maker proposed taker-owned outpoint {op}"),
+                });
+            }
+            let declared_txout = utxo.to_txout()?;
+            if !declared_txout.script_pubkey.is_p2wpkh() {
+                return Err(CoreError::MakerError {
+                    url: peer_label.to_string(),
+                    status: None,
+                    message: format!("maker input {op} scriptPubKey is not P2WPKH"),
+                });
+            }
+            let Some(chain_txout) = self.btc.get_txout(op).await? else {
+                return Err(CoreError::MakerError {
+                    url: peer_label.to_string(),
+                    status: None,
+                    message: format!("maker input {op} does not exist or is already spent"),
+                });
+            };
+            if chain_txout.value != declared_txout.value
+                || chain_txout.script_pubkey != declared_txout.script_pubkey
+            {
+                return Err(CoreError::MakerError {
+                    url: peer_label.to_string(),
+                    status: None,
+                    message: format!(
+                        "maker input {op} does not match on-chain UTXO (declared {} sat, chain {} sat)",
+                        declared_txout.value.to_sat(),
+                        chain_txout.value.to_sat()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     async fn execute_change_sweep<S: RoundSession + 'static>(
         &self,
         session: &Arc<S>,
         config: &PayJoinConfig,
         mut candidate: PayJoinCandidate<S::Peer>,
-    ) -> Result<PayJoinOutcome, CoreError> {
+    ) -> Result<PayJoinOutcome, ChangeSweepError> {
         let primary_outpoint = candidate.taker_utxos[0].outpoint;
-        let sk_opt = self.btc.secret_key_for_outpoint(primary_outpoint).await?;
+        let sk_opt = self
+            .btc
+            .secret_key_for_outpoint(primary_outpoint)
+            .await
+            .map_err(|e| ChangeSweepError::BeforeSigning(e.into()))?;
         if sk_opt.is_none() {
             candidate.makers.retain(|entry| !entry.offer.require_podle);
             if candidate.makers.is_empty() {
-                return Err(CoreError::Validation(format!(
+                return Err(ChangeSweepError::BeforeSigning(CoreError::Validation(format!(
                     "Bitcoin wallet cannot export secret keys for PoDLE (outpoint {primary_outpoint}), and no compatible change_sweep makers accept --no-podle"
-                )));
+                ))));
             }
         }
 
         let taker_outpoints: Vec<OutPoint> =
             candidate.taker_utxos.iter().map(|u| u.outpoint).collect();
+        let mut taker_owned_outpoints: HashSet<OutPoint> = self
+            .btc
+            .list_unspent(0)
+            .await
+            .map_err(|e| ChangeSweepError::BeforeSigning(e.into()))?
+            .into_iter()
+            .map(|u| u.outpoint)
+            .collect();
+        taker_owned_outpoints.extend(taker_outpoints.iter().copied());
+
         let taker_refs: Vec<UtxoRef> = candidate
             .taker_utxos
             .iter()
@@ -1463,6 +1772,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
         let taker_licash_addr = self.wallet.address();
         let taker_licash_address_hex = hex::encode(taker_licash_addr.to_bytes());
         let network = self.btc.network();
+        let target_hub = config.hub_url.trim_end_matches('/');
 
         let mut last_err: Option<CoreError> = None;
 
@@ -1474,7 +1784,8 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
 
             let podle = sk_opt
                 .map(|sk| PodleProof::create(&sk, primary_outpoint, &round_id))
-                .transpose()?;
+                .transpose()
+                .map_err(|e| ChangeSweepError::BeforeSigning(e.into()))?;
             let fill_req = FillRequest {
                 round_id: round_id.clone(),
                 mode: RoundMode::ChangeSweep,
@@ -1523,6 +1834,27 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 }
             };
 
+            if let Err(err) = self
+                .verify_maker_inputs_onchain(&peer_label, &fill.inputs, &taker_owned_outpoints)
+                .await
+            {
+                tracing::warn!(
+                    maker = %peer_label,
+                    %round_id,
+                    %err,
+                    "rejecting change_sweep fill with unverified on-chain maker inputs"
+                );
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "unverified maker inputs",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
+
             let built = match build_zero_change_payjoin(
                 PayJoinDirection::ChangeSweep,
                 config.payment_sat,
@@ -1547,24 +1879,44 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 Ok(info) => info,
                 Err(err) => {
                     abort_makers(session, &abort_target, &round_id, "hub info unavailable").await;
-                    return Err(err.into());
+                    return Err(ChangeSweepError::BeforeSigning(err.into()));
                 }
             };
             let Some(locks) = hub_info.locks.as_ref() else {
                 abort_makers(session, &abort_target, &round_id, "hub does not support locks").await;
-                return Err(CoreError::Validation(format!(
+                return Err(ChangeSweepError::BeforeSigning(CoreError::Validation(format!(
                     "hub '{}' does not advertise chain lock terms",
                     config.hub_url
-                )));
+                ))));
             };
 
             let depth = config
                 .min_depth
                 .max(offer.min_depth)
                 .max(locks.tx_depth());
-            let expiry = locks
+            let requested_expiry = locks
                 .height
                 .saturating_add(config.lock_expiry_blocks.min(offer.max_expiry_blocks));
+            let latest_expiry = match locks.latest_expiry(depth) {
+                Ok(max) => max,
+                Err(p) => {
+                    abort_makers(session, &abort_target, &round_id, "invalid hub lock terms").await;
+                    return Err(ChangeSweepError::BeforeSigning(CoreError::Validation(format!(
+                        "hub '{}' advertised invalid lock terms: {p}",
+                        config.hub_url
+                    ))));
+                }
+            };
+            let expiry = requested_expiry.min(latest_expiry);
+            if expiry < locks.height.saturating_add(2) {
+                let err = CoreError::Validation(format!(
+                    "change_sweep expiry ({expiry}) leaves < 2 blocks above hub height ({}) for depth {depth}",
+                    locks.height
+                ));
+                abort_makers(session, &abort_target, &round_id, "insufficient lock window").await;
+                last_err = Some(err);
+                continue;
+            }
 
             let lock_req = SweepLockRequest {
                 round_id: round_id.clone(),
@@ -1603,12 +1955,12 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 last_err = Some(err);
                 continue;
             }
-            if lock_resp.min_depth < depth {
+            if lock_resp.min_depth != depth {
                 let err = CoreError::MakerError {
                     url: peer_label.clone(),
                     status: None,
                     message: format!(
-                        "sweep_lock min_depth ({}) < requested ({depth})",
+                        "sweep_lock min_depth ({}) != requested ({depth})",
                         lock_resp.min_depth
                     ),
                 };
@@ -1645,75 +1997,230 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 }
             };
 
+            // Prevent cross-hub TxHandover substitution BEFORE calling `accept_tx_lock`.
+            let handed = match TxHandover::from_bytes(&handover_bytes) {
+                Ok(h) => h,
+                Err(err) => {
+                    abort_makers(
+                        session,
+                        &abort_target,
+                        &round_id,
+                        "invalid sweep_lock tx_handover",
+                    )
+                    .await;
+                    last_err = Some(CoreError::MakerError {
+                        url: peer_label.clone(),
+                        status: None,
+                        message: format!("invalid sweep_lock TxHandover bytes: {err}"),
+                    });
+                    continue;
+                }
+            };
+            if handed.hub.trim_end_matches('/') != target_hub {
+                let err = CoreError::MakerError {
+                    url: peer_label.clone(),
+                    status: None,
+                    message: format!(
+                        "sweep_lock handover hub mismatch: expected '{target_hub}', got '{}'",
+                        handed.hub.trim_end_matches('/')
+                    ),
+                };
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "sweep_lock handover hub mismatch",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
+
             let payout_msat = Msat::from_sat(built.payout_sat).ok_or_else(|| {
-                CoreError::Validation("change_sweep payout exceeds Msat range".into())
+                ChangeSweepError::BeforeSigning(CoreError::Validation(
+                    "change_sweep payout exceeds Msat range".into(),
+                ))
             })?;
             let expected = TxExpected {
                 txid: built.txid_bytes,
                 amount: payout_msat,
-                min_depth: lock_resp.min_depth,
+                min_depth: depth,
                 latest_expiry: lock_resp.expiry,
             };
 
             let owed = match self.wallet.accept_tx_lock(&handover_bytes, &expected).await {
                 Ok(owed) => owed,
                 Err(err) => {
+                    let is_local = is_local_accept_tx_lock_error(&err);
                     tracing::warn!(
                         maker = %peer_label,
                         %round_id,
+                        is_local_error = is_local,
                         %err,
                         "taker rejected Maker's change_sweep tx-lock handover"
                     );
                     abort_makers(session, &abort_target, &round_id, "tx-lock handover rejected")
                         .await;
+                    if is_local {
+                        // Local wallet / contract / hub error will fail for every Maker on this
+                        // hub; stop immediately instead of griefing remaining Makers.
+                        return Err(ChangeSweepError::BeforeSigning(err.into()));
+                    }
                     last_err = Some(err.into());
                     continue;
                 }
             };
 
+            if owed.hub.trim_end_matches('/') != target_hub {
+                let err = CoreError::MakerError {
+                    url: peer_label.clone(),
+                    status: None,
+                    message: format!(
+                        "accepted tx-lock hub mismatch: expected '{target_hub}', got '{}'",
+                        owed.hub.trim_end_matches('/')
+                    ),
+                };
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "accepted tx-lock hub mismatch",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
+            if owed.depth != depth {
+                let err = CoreError::MakerError {
+                    url: peer_label.clone(),
+                    status: None,
+                    message: format!(
+                        "accepted tx-lock depth mismatch: expected {depth}, got {}",
+                        owed.depth
+                    ),
+                };
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "accepted tx-lock depth mismatch",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
+
             if self.skip_sweep_finalize_for_test.load(Ordering::SeqCst) {
-                return Err(CoreError::Other("sweep finalize skipped for test".into()));
+                return Err(ChangeSweepError::AfterSigning(CoreError::Other(
+                    "sweep finalize skipped for test".into(),
+                )));
             }
 
             let taker_partial = self
                 .btc
                 .sign_psbt_inputs(&built.psbt, &taker_outpoints)
-                .await?;
+                .await
+                .map_err(|e| ChangeSweepError::BeforeSigning(e.into()))?;
+
+            // Persist the incoming sweep in `signing` state BEFORE transmitting our partial
+            // signatures to the Maker so a crash/timeout mid-`sweep_finalize` keeps these UTXOs
+            // reserved until the owed tx-lock settles.
+            self.store
+                .lock()
+                .expect("TakerStore lock poisoned")
+                .insert_incoming_sweep(&NewIncomingSweep {
+                    round_id: &round_id,
+                    hub_url: &config.hub_url,
+                    txid: built.txid,
+                    lock_id: &owed.id,
+                    spent_outpoints: &taker_outpoints,
+                })
+                .map_err(ChangeSweepError::BeforeSigning)?;
 
             let fin_req = SweepFinalizeRequest {
                 round_id: round_id.clone(),
                 partial_psbt_base64: psbt_to_base64(&taker_partial),
             };
-            let fin_resp = session.sweep_finalize(&peer, &fin_req).await?;
+            let fin_resp = session
+                .sweep_finalize(&peer, &fin_req)
+                .await
+                .map_err(ChangeSweepError::AfterSigning)?;
 
             if fin_resp.round_id != round_id {
-                return Err(CoreError::MakerError {
+                return Err(ChangeSweepError::AfterSigning(CoreError::MakerError {
                     url: peer_label,
                     status: None,
                     message: format!(
                         "sweep_finalize round_id mismatch: expected '{round_id}', got '{}'",
                         fin_resp.round_id
                     ),
-                });
+                }));
             }
             let final_tx: Transaction = deserialize_hex(&fin_resp.tx_hex).map_err(|e| {
-                CoreError::MakerError {
+                ChangeSweepError::AfterSigning(CoreError::MakerError {
                     url: peer_label.clone(),
                     status: None,
                     message: format!("invalid sweep_finalize tx_hex: {e}"),
-                }
+                })
             })?;
             let actual_txid = final_tx.compute_txid();
             if actual_txid != built.txid || fin_resp.txid != built.txid.to_string() {
-                return Err(CoreError::MakerError {
+                return Err(ChangeSweepError::AfterSigning(CoreError::MakerError {
                     url: peer_label,
                     status: None,
                     message: format!(
                         "sweep_finalize txid mismatch: expected {}, got response '{}' / tx '{}'",
                         built.txid, fin_resp.txid, actual_txid
                     ),
-                });
+                }));
             }
+            verify_finalized_p2wpkh_tx(&final_tx, &built.psbt).map_err(|e| {
+                ChangeSweepError::AfterSigning(CoreError::MakerError {
+                    url: peer_label.clone(),
+                    status: None,
+                    message: format!("invalid finalized sweep transaction: {e}"),
+                })
+            })?;
+
+            // Best-effort local broadcast so Taker never relies solely on Maker propagation, while
+            // still rejecting consensus/signature failures.
+            match self.btc.broadcast(&final_tx).await {
+                Ok(_) => {}
+                Err(err) => {
+                    let already_broadcast = match &err {
+                        BtcError::DoubleSpend(_) => self
+                            .btc
+                            .get_txout(taker_outpoints[0])
+                            .await
+                            .map_err(|e| ChangeSweepError::AfterSigning(e.into()))?
+                            .is_none(),
+                        BtcError::Rpc { code, message } => {
+                            let lower = message.to_ascii_lowercase();
+                            *code == -27
+                                || lower.contains("already in block chain")
+                                || lower.contains("txn-already-known")
+                                || lower.contains("txn-already-in-mempool")
+                        }
+                        _ => false,
+                    };
+                    if already_broadcast {
+                        tracing::debug!(
+                            %round_id,
+                            txid = %built.txid,
+                            %err,
+                            "change_sweep final_tx already present in mempool or chain"
+                        );
+                    } else {
+                        return Err(ChangeSweepError::AfterSigning(err.into()));
+                    }
+                }
+            }
+
+            self.store
+                .lock()
+                .expect("TakerStore lock poisoned")
+                .mark_incoming_sweep_broadcast(&round_id)
+                .map_err(ChangeSweepError::AfterSigning)?;
 
             tracing::info!(
                 %round_id,
@@ -1744,10 +2251,12 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
             });
         }
 
-        Err(last_err.unwrap_or(CoreError::InsufficientMakers {
-            found: 0,
-            required: 1,
-        }))
+        Err(ChangeSweepError::BeforeSigning(
+            last_err.unwrap_or(CoreError::InsufficientMakers {
+                found: 0,
+                required: 1,
+            }),
+        ))
     }
 
     async fn execute_top_up<S: RoundSession + 'static>(
@@ -1770,6 +2279,15 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
 
         let taker_outpoints: Vec<OutPoint> =
             candidate.taker_utxos.iter().map(|u| u.outpoint).collect();
+        let mut taker_owned_outpoints: HashSet<OutPoint> = self
+            .btc
+            .list_unspent(0)
+            .await?
+            .into_iter()
+            .map(|u| u.outpoint)
+            .collect();
+        taker_owned_outpoints.extend(taker_outpoints.iter().copied());
+
         let taker_refs: Vec<UtxoRef> = candidate
             .taker_utxos
             .iter()
@@ -1835,6 +2353,27 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                     continue;
                 }
             };
+
+            if let Err(err) = self
+                .verify_maker_inputs_onchain(&peer_label, &contrib.inputs, &taker_owned_outpoints)
+                .await
+            {
+                tracing::warn!(
+                    maker = %peer_label,
+                    %round_id,
+                    %err,
+                    "rejecting top_up fill with unverified on-chain maker inputs"
+                );
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "unverified maker inputs",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
 
             let built = match build_zero_change_payjoin(
                 PayJoinDirection::TopUp,
@@ -1907,9 +2446,33 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                 .min_depth
                 .max(offer.min_depth)
                 .max(locks.tx_depth());
-            let expiry = locks
-                .height
-                .saturating_add(config.lock_expiry_blocks.min(offer.max_expiry_blocks));
+            // Never allow an untrusted Maker to shrink Taker's conflict-sighting window below
+            // `config.lock_expiry_blocks`.
+            let expiry = locks.height.saturating_add(config.lock_expiry_blocks);
+            let latest_expiry = match locks.latest_expiry(depth) {
+                Ok(max) => max,
+                Err(p) => {
+                    abort_makers(session, &abort_target, &round_id, "invalid hub lock terms").await;
+                    return Err(CoreError::Validation(format!(
+                        "hub '{}' advertised invalid lock terms: {p}",
+                        config.hub_url
+                    )));
+                }
+            };
+            if expiry > latest_expiry {
+                let err = CoreError::Validation(format!(
+                    "computed top_up lock expiry ({expiry}) exceeds hub latest_expiry ({latest_expiry}) for depth {depth}"
+                ));
+                abort_makers(
+                    session,
+                    &abort_target,
+                    &round_id,
+                    "lock expiry exceeds hub latest_expiry",
+                )
+                .await;
+                last_err = Some(err);
+                continue;
+            }
             let terms = TxLockTerms {
                 start: None,
                 expiry: Some(expiry),
@@ -1930,6 +2493,7 @@ impl<T: Transport, B: BitcoinBackend> TakerClient<T, B> {
                     coinjoin_txid: built.txid,
                     conflict_txid,
                     conflict_input: taker_outpoints[0],
+                    spent_outpoints: &taker_outpoints,
                     conflict_tx_hex: &conflict_tx_hex,
                     lock_expiry: expiry,
                     min_depth: depth,
@@ -2485,6 +3049,180 @@ fn validate_sign_response(
     Ok(partial)
 }
 
+#[derive(Debug)]
+enum ChangeSweepError {
+    /// Failed before Taker released any signature (safe to fall back to TopUp in `Auto` mode).
+    BeforeSigning(CoreError),
+    /// Failed after Taker signed or persisted an incoming sweep (must NOT fall back to TopUp).
+    AfterSigning(CoreError),
+}
+
+fn is_local_accept_tx_lock_error(err: &licash_wallet::Error) -> bool {
+    match err {
+        licash_wallet::Error::Setup(_)
+        | licash_wallet::Error::Storage(_)
+        | licash_wallet::Error::Unavailable { .. }
+        | licash_wallet::Error::UnknownHub(_)
+        | licash_wallet::Error::Chain(_)
+        | licash_wallet::Error::Disputed { .. }
+        | licash_wallet::Error::ContractEndsSoon { .. }
+        | licash_wallet::Error::Unprotected { .. } => true,
+        licash_wallet::Error::Invalid(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            (lower.contains("is unprotected at") && !lower.contains("is not of the chain"))
+                || lower.contains("knows no contract")
+                || lower.contains("no contract of graph")
+        }
+        _ => false,
+    }
+}
+
+fn max_acceptable_sweep_depth(config_min_depth: u32) -> u32 {
+    config_min_depth.max(6).saturating_add(12)
+}
+
+fn dummy_p2wpkh_script() -> ScriptBuf {
+    let mut bytes = [0u8; 22];
+    bytes[0] = 0x00;
+    bytes[1] = 0x14;
+    ScriptBuf::from_bytes(bytes.to_vec())
+}
+
+fn payjoin_tx_vbytes(num_taker_inputs: usize, recipient_script: &Script) -> u64 {
+    let maker_p2wpkh = dummy_p2wpkh_script();
+    estimate_p2wpkh_tx_vbytes_for_outputs(
+        num_taker_inputs.saturating_add(1),
+        &[recipient_script, maker_p2wpkh.as_script()],
+    )
+}
+
+fn validate_explicit_payjoin_miner_fee(
+    explicit_miner_fee_sat: Option<u64>,
+    num_taker_inputs: usize,
+    recipient_script: &Script,
+) -> Result<(), CoreError> {
+    if let Some(fee) = explicit_miner_fee_sat {
+        let min_fee = payjoin_tx_vbytes(num_taker_inputs, recipient_script);
+        if fee < min_fee {
+            return Err(CoreError::Validation(format!(
+                "miner_fee_sat ({fee}) is below 1 sat/vB minimum ({min_fee} sat) for {}-input PayJoin",
+                num_taker_inputs.saturating_add(1)
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_coinjoin_taker_inputs_and_fee(
+    first_utxo: WalletUtxo,
+    remaining_utxos: Vec<WalletUtxo>,
+    sum_excess: u64,
+    taker_output_sat: u64,
+    explicit_miner_fee_sat: u64,
+    dynamic_feerate_sat_per_vb: Option<u64>,
+    maker_input_count: usize,
+    maker_output_spks: &[ScriptBuf],
+    taker_equal_spk: &Script,
+    taker_change_spk: &Script,
+) -> Result<(Vec<WalletUtxo>, u64), CoreError> {
+    let mut base_scripts: Vec<&Script> = Vec::with_capacity(maker_output_spks.len() + 1);
+    base_scripts.extend(maker_output_spks.iter().map(ScriptBuf::as_script));
+    base_scripts.push(taker_equal_spk);
+
+    let mut with_change_scripts: Vec<&Script> = Vec::with_capacity(base_scripts.len() + 1);
+    with_change_scripts.extend(base_scripts.iter().copied());
+    with_change_scripts.push(taker_change_spk);
+
+    let min_change_sat = DUST_LIMIT_SAT.max(taker_change_spk.minimal_non_dust().to_sat());
+
+    let resolve_fee_for_state =
+        |selected_len: usize, sum_taker_in: u64| -> Result<Option<u64>, CoreError> {
+            let available = sum_taker_in.saturating_add(sum_excess);
+            match dynamic_feerate_sat_per_vb {
+                None => {
+                    let required = taker_output_sat
+                        .checked_add(explicit_miner_fee_sat)
+                        .ok_or_else(|| {
+                            CoreError::Validation(
+                                "taker_output_sat + miner_fee_sat overflow".into(),
+                            )
+                        })?;
+                    if available >= required {
+                        Ok(Some(explicit_miner_fee_sat))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Some(feerate) => {
+                    let total_inputs = maker_input_count.saturating_add(selected_len);
+                    let fee_without_change = feerate.saturating_mul(
+                        estimate_p2wpkh_tx_vbytes_for_outputs(total_inputs, &base_scripts),
+                    );
+                    let fee_with_change = feerate.saturating_mul(
+                        estimate_p2wpkh_tx_vbytes_for_outputs(total_inputs, &with_change_scripts),
+                    );
+                    let req_with_change = taker_output_sat
+                        .checked_add(fee_with_change)
+                        .ok_or_else(|| {
+                            CoreError::Validation(
+                                "taker_output_sat + dynamic miner_fee_sat overflow".into(),
+                            )
+                        })?;
+                    if available >= req_with_change {
+                        // Either emits a change output at exact `fee_with_change` or absorbs
+                        // sub-dust residual into a fee >= `fee_with_change` > `fee_without_change`.
+                        return Ok(Some(fee_with_change));
+                    }
+                    let req_without_change = taker_output_sat
+                        .checked_add(fee_without_change)
+                        .ok_or_else(|| {
+                            CoreError::Validation(
+                                "taker_output_sat + dynamic miner_fee_sat overflow".into(),
+                            )
+                        })?;
+                    if available >= req_without_change
+                        && available - req_without_change < min_change_sat
+                    {
+                        // Residual is strictly below change dust, so no change output is emitted
+                        // and `effective_miner_fee_sat >= fee_without_change`.
+                        return Ok(Some(fee_without_change));
+                    }
+                    Ok(None)
+                }
+            }
+        };
+
+    let mut selected_taker = vec![first_utxo];
+    let mut sum_taker_in = selected_taker[0].amount_sat;
+    if let Some(fee) = resolve_fee_for_state(selected_taker.len(), sum_taker_in)? {
+        return Ok((selected_taker, fee));
+    }
+
+    for utxo in remaining_utxos {
+        sum_taker_in = sum_taker_in.saturating_add(utxo.amount_sat);
+        selected_taker.push(utxo);
+        if let Some(fee) = resolve_fee_for_state(selected_taker.len(), sum_taker_in)? {
+            return Ok((selected_taker, fee));
+        }
+    }
+
+    let final_min_fee = match dynamic_feerate_sat_per_vb {
+        None => explicit_miner_fee_sat,
+        Some(feerate) => {
+            let total_inputs = maker_input_count.saturating_add(selected_taker.len());
+            feerate.saturating_mul(estimate_p2wpkh_tx_vbytes_for_outputs(
+                total_inputs,
+                &with_change_scripts,
+            ))
+        }
+    };
+    let required_taker_side = taker_output_sat.saturating_add(final_min_fee);
+    Err(CoreError::InsufficientLiquidity(format!(
+        "taker inputs ({sum_taker_in} sat) + maker excess ({sum_excess} sat) < required ({required_taker_side} sat)"
+    )))
+}
+
 #[derive(Debug, Clone)]
 struct PayJoinCandidate<P> {
     taker_utxos: Vec<WalletUtxo>,
@@ -2509,21 +3247,27 @@ fn payjoin_miner_fee_sat(
     explicit_miner_fee_sat: Option<u64>,
     payjoin_feerate_sat_per_vb: u64,
     num_taker_inputs: usize,
+    recipient_script: &Script,
 ) -> u64 {
     explicit_miner_fee_sat.unwrap_or_else(|| {
         payjoin_feerate_sat_per_vb
-            .saturating_mul(estimate_p2wpkh_tx_vbytes(num_taker_inputs.saturating_add(1), 2))
+            .saturating_mul(payjoin_tx_vbytes(num_taker_inputs, recipient_script))
     })
 }
 
 fn compatible_change_sweep_makers<P: Clone + Ord>(
     offers: &[PeerOffer<P>],
     delta_sat: u64,
+    config_min_depth: u32,
 ) -> Vec<PeerOffer<P>> {
+    let max_depth = max_acceptable_sweep_depth(config_min_depth);
     let mut compatible: Vec<PeerOffer<P>> = offers
         .iter()
         .filter(|entry| {
             if !entry.offer.modes.contains(&RoundMode::ChangeSweep) {
+                return false;
+            }
+            if entry.offer.min_depth > max_depth || entry.offer.max_expiry_blocks < 2 {
                 return false;
             }
             let fee = entry.offer.fee_for_delta(delta_sat);
@@ -2546,12 +3290,15 @@ fn compatible_topup_makers<P: Clone + Ord>(
     offers: &[PeerOffer<P>],
     delta_sat: u64,
     available_ecash_sat: u64,
+    lock_expiry_blocks: u32,
 ) -> (Vec<PeerOffer<P>>, bool) {
     let mut compatible = Vec::new();
     let mut any_maker_capable = false;
 
     for entry in offers {
-        if !entry.offer.modes.contains(&RoundMode::PayJoin) || entry.offer.max_ecash_change_sat == 0
+        if !entry.offer.modes.contains(&RoundMode::PayJoin)
+            || entry.offer.max_ecash_change_sat == 0
+            || entry.offer.max_expiry_blocks < lock_expiry_blocks
         {
             continue;
         }
@@ -2578,17 +3325,26 @@ fn compatible_topup_makers<P: Clone + Ord>(
     (compatible, any_maker_capable)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn select_change_sweep_candidate<P: Clone + Ord>(
     payment_sat: u64,
     explicit_miner_fee_sat: Option<u64>,
     payjoin_feerate_sat_per_vb: u64,
+    recipient_script: &Script,
+    config_min_depth: u32,
     utxos: &[WalletUtxo],
     offers: &[PeerOffer<P>],
 ) -> Option<PayJoinCandidate<P>> {
-    let m1 = payjoin_miner_fee_sat(explicit_miner_fee_sat, payjoin_feerate_sat_per_vb, 1);
+    let m1 = payjoin_miner_fee_sat(
+        explicit_miner_fee_sat,
+        payjoin_feerate_sat_per_vb,
+        1,
+        recipient_script,
+    );
     let mut fallback: Option<PayJoinCandidate<P>> = None;
+    let req1_opt = payment_sat.checked_add(m1);
 
-    if let Some(req1) = payment_sat.checked_add(m1) {
+    if let Some(req1) = req1_opt {
         let mut singles: Vec<&WalletUtxo> = utxos.iter().filter(|u| u.amount_sat > req1).collect();
         singles.sort_by(|a, b| {
             a.amount_sat
@@ -2598,7 +3354,7 @@ fn select_change_sweep_candidate<P: Clone + Ord>(
 
         for utxo in singles {
             let delta_sat = utxo.amount_sat - req1;
-            let makers = compatible_change_sweep_makers(offers, delta_sat);
+            let makers = compatible_change_sweep_makers(offers, delta_sat, config_min_depth);
             let candidate = PayJoinCandidate {
                 taker_utxos: vec![utxo.clone()],
                 miner_fee_sat: m1,
@@ -2615,8 +3371,13 @@ fn select_change_sweep_candidate<P: Clone + Ord>(
     }
 
     // No single UTXO yielded a compatible ChangeSweep maker; try multi-input accumulation
-    // (largest UTXOs first) recalculating dynamic miner fee for `k + 1` inputs.
-    let mut desc: Vec<&WalletUtxo> = utxos.iter().collect();
+    // (largest UTXOs first), excluding UTXOs that individually already exceeded `req1` (their
+    // delta_sat already exceeded all Makers' `max_ecash_spend_sat`, and adding inputs only grows
+    // delta_sat) so smaller UTXOs can combine cleanly.
+    let mut desc: Vec<&WalletUtxo> = match req1_opt {
+        Some(req1) => utxos.iter().filter(|u| u.amount_sat <= req1).collect(),
+        None => utxos.iter().collect(),
+    };
     desc.sort_by(|a, b| {
         b.amount_sat
             .cmp(&a.amount_sat)
@@ -2628,21 +3389,21 @@ fn select_change_sweep_candidate<P: Clone + Ord>(
     for utxo in desc {
         sum = sum.saturating_add(utxo.amount_sat);
         selected.push(utxo.clone());
-        if selected.len() == 1 && fallback.is_some() {
-            // Single UTXOs were already evaluated above.
+        if selected.len() < 2 {
             continue;
         }
         let m_k = payjoin_miner_fee_sat(
             explicit_miner_fee_sat,
             payjoin_feerate_sat_per_vb,
             selected.len(),
+            recipient_script,
         );
         let Some(req_k) = payment_sat.checked_add(m_k) else {
             continue;
         };
         if sum > req_k {
             let delta_sat = sum - req_k;
-            let makers = compatible_change_sweep_makers(offers, delta_sat);
+            let makers = compatible_change_sweep_makers(offers, delta_sat, config_min_depth);
             let candidate = PayJoinCandidate {
                 taker_utxos: selected.clone(),
                 miner_fee_sat: m_k,
@@ -2668,11 +3429,18 @@ fn select_top_up_candidate<P: Clone + Ord>(
     payjoin_feerate_sat_per_vb: u64,
     conflict_fee_sat: u64,
     available_ecash_sat: u64,
+    recipient_script: &Script,
+    lock_expiry_blocks: u32,
     utxos: &[WalletUtxo],
     offers: &[PeerOffer<P>],
 ) -> Option<TopUpSelection<P>> {
     let min_conflict_utxo = conflict_fee_sat.saturating_add(DUST_LIMIT_SAT);
-    let m1 = payjoin_miner_fee_sat(explicit_miner_fee_sat, payjoin_feerate_sat_per_vb, 1);
+    let m1 = payjoin_miner_fee_sat(
+        explicit_miner_fee_sat,
+        payjoin_feerate_sat_per_vb,
+        1,
+        recipient_script,
+    );
     let req1 = payment_sat.checked_add(m1)?;
 
     // Prefer the largest single UTXO with `conflict_fee + dust < amount < payment + m1`
@@ -2694,7 +3462,7 @@ fn select_top_up_candidate<P: Clone + Ord>(
     let mut delta_sat = req1 - sum;
 
     let (mut makers, mut any_maker_capable) =
-        compatible_topup_makers(offers, delta_sat, available_ecash_sat);
+        compatible_topup_makers(offers, delta_sat, available_ecash_sat, lock_expiry_blocks);
 
     if makers.is_empty() {
         // Greedily add additional UTXOs (largest first) while staying strictly below
@@ -2711,8 +3479,12 @@ fn select_top_up_candidate<P: Clone + Ord>(
 
         for utxo in remaining {
             let next_k = selected.len().saturating_add(1);
-            let m_next =
-                payjoin_miner_fee_sat(explicit_miner_fee_sat, payjoin_feerate_sat_per_vb, next_k);
+            let m_next = payjoin_miner_fee_sat(
+                explicit_miner_fee_sat,
+                payjoin_feerate_sat_per_vb,
+                next_k,
+                recipient_script,
+            );
             let Some(req_next) = payment_sat.checked_add(m_next) else {
                 continue;
             };
@@ -2726,8 +3498,12 @@ fn select_top_up_candidate<P: Clone + Ord>(
                     sum = new_sum;
                     miner_fee_sat = m_next;
                     delta_sat = new_delta;
-                    let (next_makers, next_capable) =
-                        compatible_topup_makers(offers, delta_sat, available_ecash_sat);
+                    let (next_makers, next_capable) = compatible_topup_makers(
+                        offers,
+                        delta_sat,
+                        available_ecash_sat,
+                        lock_expiry_blocks,
+                    );
                     makers = next_makers;
                     any_maker_capable = any_maker_capable || next_capable;
                     if !makers.is_empty() {
@@ -2757,6 +3533,9 @@ fn select_payjoin_plan<P: Clone + Ord>(
     payjoin_feerate_sat_per_vb: u64,
     conflict_fee_sat: u64,
     available_ecash_sat: u64,
+    recipient_script: &Script,
+    lock_expiry_blocks: u32,
+    config_min_depth: u32,
     utxos: &[WalletUtxo],
     offers: &[PeerOffer<P>],
 ) -> Result<SelectedPayJoinPlan<P>, CoreError> {
@@ -2766,6 +3545,8 @@ fn select_payjoin_plan<P: Clone + Ord>(
                 payment_sat,
                 explicit_miner_fee_sat,
                 payjoin_feerate_sat_per_vb,
+                recipient_script,
+                config_min_depth,
                 utxos,
                 offers,
             ) else {
@@ -2788,6 +3569,8 @@ fn select_payjoin_plan<P: Clone + Ord>(
                 payjoin_feerate_sat_per_vb,
                 conflict_fee_sat,
                 available_ecash_sat,
+                recipient_script,
+                lock_expiry_blocks,
                 utxos,
                 offers,
             ) else {
@@ -2815,6 +3598,8 @@ fn select_payjoin_plan<P: Clone + Ord>(
                 payment_sat,
                 explicit_miner_fee_sat,
                 payjoin_feerate_sat_per_vb,
+                recipient_script,
+                config_min_depth,
                 utxos,
                 offers,
             );
@@ -2828,6 +3613,8 @@ fn select_payjoin_plan<P: Clone + Ord>(
                 payjoin_feerate_sat_per_vb,
                 conflict_fee_sat,
                 available_ecash_sat,
+                recipient_script,
+                lock_expiry_blocks,
                 utxos,
                 offers,
             );
@@ -2878,11 +3665,14 @@ fn validate_sweep_fill_response(
             ),
         });
     }
-    if resp.inputs.is_empty() {
+    if resp.inputs.len() != 1 {
         return Err(CoreError::MakerError {
             url: url.to_string(),
             status: None,
-            message: "maker returned zero inputs".into(),
+            message: format!(
+                "maker must return exactly 1 input for change_sweep, got {}",
+                resp.inputs.len()
+            ),
         });
     }
 
@@ -2948,11 +3738,14 @@ fn validate_topup_fill_response(
             ),
         });
     }
-    if resp.inputs.is_empty() {
+    if resp.inputs.len() != 1 {
         return Err(CoreError::MakerError {
             url: url.to_string(),
             status: None,
-            message: "maker returned zero inputs".into(),
+            message: format!(
+                "maker must return exactly 1 input for top_up, got {}",
+                resp.inputs.len()
+            ),
         });
     }
 
@@ -3126,6 +3919,7 @@ mod tests {
 
         // Dynamic fee with 5 sat/vB for 2 inputs, 2 outputs.
         let feerate = 5;
+        let recipient_spk = sample_p2wpkh_script(99);
         let expected_fee = feerate * estimate_p2wpkh_tx_vbytes(2, 2);
         let plan = select_payjoin_plan(
             PayJoinDirectionPreference::Auto,
@@ -3134,6 +3928,9 @@ mod tests {
             feerate,
             500,
             0,
+            recipient_spk.as_script(),
+            30,
+            1,
             &utxos,
             &offers,
         )
@@ -3170,6 +3967,7 @@ mod tests {
         )];
 
         let feerate = 2;
+        let recipient_spk = sample_p2wpkh_script(99);
         let expected_fee = feerate * estimate_p2wpkh_tx_vbytes(3, 2);
         let plan = select_payjoin_plan(
             PayJoinDirectionPreference::ChangeSweep,
@@ -3178,6 +3976,9 @@ mod tests {
             feerate,
             500,
             0,
+            recipient_spk.as_script(),
+            30,
+            1,
             &utxos,
             &offers,
         )
@@ -3210,6 +4011,7 @@ mod tests {
             100_000,
             0,
         )];
+        let recipient_spk = sample_p2wpkh_script(99);
 
         // Plenty of ecash: picks largest single UTXO (45_000) to minimize delta.
         let plan = select_payjoin_plan(
@@ -3219,6 +4021,9 @@ mod tests {
             1,
             300,
             80_000,
+            recipient_spk.as_script(),
+            30,
+            1,
             &utxos,
             &offers,
         )
@@ -3241,6 +4046,9 @@ mod tests {
             1,
             300,
             25_000,
+            recipient_spk.as_script(),
+            30,
+            1,
             &utxos,
             &offers,
         )
@@ -3266,6 +4074,7 @@ mod tests {
             100_000,
             0,
         )];
+        let recipient_spk = sample_p2wpkh_script(99);
 
         // UTXO <= conflict_fee (500) + dust (546) cannot fund conflict tx.
         let tiny_utxos = vec![make_utxo(1, 1_046)];
@@ -3276,6 +4085,9 @@ mod tests {
             1,
             500,
             50_000,
+            recipient_spk.as_script(),
+            30,
+            1,
             &tiny_utxos,
             &offers,
         )
@@ -3291,6 +4103,9 @@ mod tests {
             1,
             500,
             0,
+            recipient_spk.as_script(),
+            30,
+            1,
             &valid_utxos,
             &offers,
         )
@@ -3392,7 +4207,7 @@ mod tests {
         assert_eq!(contrib.fee_sat, fee);
 
         // TopUp fill with maker input < delta + dust rejected
-        let mut too_small = topup_fill;
+        let mut too_small = topup_fill.clone();
         too_small.inputs[0].amount_sat = delta + DUST_LIMIT_SAT - 1;
         too_small.maker_output_sat = Some(DUST_LIMIT_SAT - 1);
         assert!(validate_topup_fill_response(
@@ -3404,5 +4219,246 @@ mod tests {
             Network::Regtest
         )
         .is_err());
+
+        // Multi-input Maker fills must be rejected for both ChangeSweep and TopUp.
+        let mut two_in_sweep = sweep_fill.clone();
+        two_in_sweep.inputs.push(utxo.clone());
+        two_in_sweep.maker_output_sat = Some(225_000);
+        assert!(validate_sweep_fill_response(
+            "http://m1",
+            "r1",
+            delta,
+            &offer,
+            &two_in_sweep,
+            Network::Regtest
+        )
+        .is_err());
+
+        let mut two_in_topup = topup_fill;
+        two_in_topup.inputs.push(utxo);
+        two_in_topup.maker_output_sat = Some(175_000);
+        assert!(validate_topup_fill_response(
+            "http://m1",
+            "r2",
+            delta,
+            &offer,
+            two_in_topup,
+            Network::Regtest
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn topup_filters_short_max_expiry_and_sweep_caps_min_depth() {
+        let mut short_expiry = make_offer(
+            "maker-short",
+            vec![RoundMode::PayJoin],
+            200,
+            0,
+            500_000,
+            0,
+        );
+        short_expiry.offer.max_expiry_blocks = 10;
+        let mut good_expiry = make_offer(
+            "maker-good",
+            vec![RoundMode::PayJoin],
+            300,
+            0,
+            500_000,
+            0,
+        );
+        good_expiry.offer.max_expiry_blocks = 30;
+
+        let (makers, capable) = compatible_topup_makers(
+            &[short_expiry, good_expiry],
+            20_000,
+            100_000,
+            20,
+        );
+        assert!(capable);
+        assert_eq!(makers.len(), 1);
+        assert_eq!(makers[0].offer.maker_id, "maker-good");
+
+        // ChangeSweep rejects excessive min_depth (500-block freeze attack) and max_expiry_blocks < 2.
+        let mut freeze_maker = make_offer(
+            "maker-freeze",
+            vec![RoundMode::ChangeSweep],
+            100,
+            0,
+            0,
+            500_000,
+        );
+        freeze_maker.offer.min_depth = 500;
+        let mut tiny_expiry_maker = make_offer(
+            "maker-tiny-exp",
+            vec![RoundMode::ChangeSweep],
+            100,
+            0,
+            0,
+            500_000,
+        );
+        tiny_expiry_maker.offer.max_expiry_blocks = 1;
+        let mut ok_sweep = make_offer(
+            "maker-ok",
+            vec![RoundMode::ChangeSweep],
+            200,
+            0,
+            0,
+            500_000,
+        );
+        ok_sweep.offer.min_depth = 6;
+
+        let sweep_makers = compatible_change_sweep_makers(
+            &[freeze_maker, tiny_expiry_maker, ok_sweep],
+            20_000,
+            1,
+        );
+        assert_eq!(sweep_makers.len(), 1);
+        assert_eq!(sweep_makers[0].offer.maker_id, "maker-ok");
+    }
+
+    #[test]
+    fn change_sweep_multi_utxo_fallback_skips_oversized_single_utxo() {
+        // Large 1_000_000 sat UTXO individually exceeds payment + fee with delta ~940_000,
+        // which exceeds Maker's 50_000 max_ecash_spend_sat. Smaller UTXOs (45_000 + 30_000)
+        // must combine cleanly to produce delta ~14_500 <= 50_000!
+        let utxos = vec![
+            make_utxo(1, 1_000_000),
+            make_utxo(2, 45_000),
+            make_utxo(3, 30_000),
+        ];
+        let offers = vec![make_offer(
+            "maker-capped",
+            vec![RoundMode::ChangeSweep],
+            200,
+            0,
+            0,
+            50_000,
+        )];
+        let recipient_spk = sample_p2wpkh_script(99);
+        let plan = select_payjoin_plan(
+            PayJoinDirectionPreference::ChangeSweep,
+            60_000,
+            None,
+            2,
+            500,
+            0,
+            recipient_spk.as_script(),
+            30,
+            1,
+            &utxos,
+            &offers,
+        )
+        .expect("should combine smaller UTXOs instead of sticking to oversized UTXO");
+
+        match plan {
+            SelectedPayJoinPlan::ChangeSweep(c) => {
+                assert_eq!(c.taker_utxos.len(), 2);
+                assert_eq!(c.taker_utxos[0].amount_sat, 45_000);
+                assert_eq!(c.taker_utxos[1].amount_sat, 30_000);
+                assert_eq!(c.makers.len(), 1);
+            }
+            other => panic!("expected ChangeSweep, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn script_aware_payjoin_vbytes_and_min_fee_floor() {
+        let p2wpkh = sample_p2wpkh_script(1);
+        let mut p2tr_bytes = vec![0x51, 0x20];
+        p2tr_bytes.extend_from_slice(&[0xaa; 32]);
+        let p2tr = ScriptBuf::from_bytes(p2tr_bytes);
+
+        let vbytes_p2wpkh = payjoin_tx_vbytes(1, p2wpkh.as_script());
+        let vbytes_p2tr = payjoin_tx_vbytes(1, p2tr.as_script());
+        assert_eq!(vbytes_p2wpkh, estimate_p2wpkh_tx_vbytes(2, 2));
+        assert_eq!(vbytes_p2tr, vbytes_p2wpkh + 12);
+
+        // Explicit miner fee below 1 sat/vB for P2TR is rejected; exact floor is accepted.
+        assert!(validate_explicit_payjoin_miner_fee(
+            Some(vbytes_p2tr - 1),
+            1,
+            p2tr.as_script()
+        )
+        .is_err());
+        assert!(validate_explicit_payjoin_miner_fee(
+            Some(vbytes_p2tr),
+            1,
+            p2tr.as_script()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn dynamic_coinjoin_fee_accounts_for_all_inputs_and_outputs() {
+        let maker_spks = vec![
+            sample_p2wpkh_script(10),
+            sample_p2wpkh_script(11),
+            sample_p2wpkh_script(12),
+        ];
+        let taker_eq = sample_p2wpkh_script(20);
+        let taker_chg = sample_p2wpkh_script(21);
+        let feerate = 5;
+
+        // 3 maker inputs + 1 taker input = 4 inputs, 5 outputs (with change).
+        let expected_fee = feerate * estimate_p2wpkh_tx_vbytes(4, 5);
+        let (selected, fee) = select_coinjoin_taker_inputs_and_fee(
+            make_utxo(1, 200_000),
+            vec![make_utxo(2, 50_000)],
+            10_000,
+            100_000,
+            0,
+            Some(feerate),
+            3,
+            &maker_spks,
+            taker_eq.as_script(),
+            taker_chg.as_script(),
+        )
+        .expect("dynamic fee with change");
+        assert_eq!(selected.len(), 1);
+        assert_eq!(fee, expected_fee);
+
+        // When first UTXO covers payment + 1-input fee WITHOUT change only by falling short,
+        // selecting a second UTXO recomputes the 5-input dynamic fee cleanly.
+        let expected_fee_5in = feerate * estimate_p2wpkh_tx_vbytes(5, 5);
+        let (selected2, fee2) = select_coinjoin_taker_inputs_and_fee(
+            make_utxo(1, 90_000),
+            vec![make_utxo(2, 50_000)],
+            5_000,
+            100_000,
+            0,
+            Some(feerate),
+            3,
+            &maker_spks,
+            taker_eq.as_script(),
+            taker_chg.as_script(),
+        )
+        .expect("dynamic fee with 2 taker inputs");
+        assert_eq!(selected2.len(), 2);
+        assert_eq!(fee2, expected_fee_5in);
+    }
+
+    #[test]
+    fn local_accept_tx_lock_error_classification() {
+        assert!(is_local_accept_tx_lock_error(
+            &licash_wallet::Error::UnknownHub("https://hub".into())
+        ));
+        assert!(is_local_accept_tx_lock_error(
+            &licash_wallet::Error::Chain("no chain".into())
+        ));
+        assert!(is_local_accept_tx_lock_error(
+            &licash_wallet::Error::Invalid(
+                "the transaction lock is unprotected at https://hub: no contract of graph 20 or later protects notes there".into()
+            )
+        ));
+        // Maker-specific defects must NOT short-circuit other Makers.
+        assert!(!is_local_accept_tx_lock_error(
+            &licash_wallet::Error::Invalid("the transaction lock pays 1 sat, not the 2 sat expected".into())
+        ));
+        assert!(!is_local_accept_tx_lock_error(
+            &licash_wallet::Error::Invalid(
+                "the transaction lock is unprotected at https://hub: its checkpoint, block 100, is not of the chain".into()
+            )
+        ));
     }
 }

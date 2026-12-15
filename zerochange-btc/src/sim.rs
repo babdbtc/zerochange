@@ -10,6 +10,7 @@ use bitcoin::absolute::LockTime;
 use bitcoin::block::{Header, Version};
 use bitcoin::hashes::Hash as _;
 use bitcoin::pow::CompactTarget;
+use bitcoin::psbt::PsbtSighashType;
 use bitcoin::secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
 use bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bitcoin::{
@@ -161,6 +162,12 @@ impl SimChain {
         state.mempool_utxos.get(&outpoint).cloned()
     }
 
+    /// Look up a confirmed unspent `TxOut` (ignoring unconfirmed mempool spends and unconfirmed outputs).
+    pub fn get_confirmed_txout(&self, outpoint: OutPoint) -> Option<TxOut> {
+        let state = self.state.lock().expect("SimChain lock poisoned");
+        state.utxos.get(&outpoint).map(|u| u.txout.clone())
+    }
+
     /// Fund `wallet` with `amount_sat` by paying to a fresh P2WPKH address in a coinbase
     /// transaction and mining 1 block so the UTXO is immediately confirmed (1 confirmation).
     pub fn fund(&self, wallet: &SimWallet, amount_sat: u64) -> Result<WalletUtxo, BtcError> {
@@ -251,12 +258,142 @@ impl SimChain {
     }
 
     /// Verify every P2WPKH witness signature, check for double-spends and value conservation,
-    /// and insert `tx` into the mempool.
+    /// and insert `tx` into the mempool (supporting BIP-125-style RBF replacement when all
+    /// conflicting unconfirmed transactions signal RBF and `tx` pays a strictly higher absolute fee).
     pub fn broadcast(&self, tx: &Transaction) -> Result<Txid, BtcError> {
         let mut state = self.state.lock().expect("SimChain lock poisoned");
-        validate_tx_for_mempool(&state, tx)?;
+
+        // Confirmed spends can never be replaced.
+        for txin in &tx.input {
+            if state.spent_outpoints.contains(&txin.previous_output) {
+                return Err(BtcError::DoubleSpend(txin.previous_output));
+            }
+        }
+
+        let first_mempool_conflict = tx
+            .input
+            .iter()
+            .map(|i| i.previous_output)
+            .find(|op| state.mempool_spent.contains(op));
 
         let txid = tx.compute_txid();
+
+        if let Some(conflict_op) = first_mempool_conflict {
+            let new_inputs: HashSet<OutPoint> =
+                tx.input.iter().map(|i| i.previous_output).collect();
+
+            // Compute replaceability in broadcast (topological) order per BIP-125:
+            // a mempool tx is replaceable if any input signals RBF (< 0xfffffffe) or
+            // it spends an unconfirmed output of a replaceable mempool ancestor.
+            let mut replaceable_txids: HashSet<Txid> = HashSet::new();
+            for m_tx in &state.mempool {
+                let signals_rbf = m_tx.input.iter().any(|i| i.sequence.is_rbf());
+                let inherits_rbf = m_tx
+                    .input
+                    .iter()
+                    .any(|i| replaceable_txids.contains(&i.previous_output.txid));
+                if signals_rbf || inherits_rbf {
+                    replaceable_txids.insert(m_tx.compute_txid());
+                }
+            }
+
+            // Collect direct conflicts and all their unconfirmed descendants in topological order.
+            let mut evicted: HashSet<usize> = HashSet::new();
+            let mut evicted_txids: HashSet<Txid> = HashSet::new();
+            for (idx, m_tx) in state.mempool.iter().enumerate() {
+                let direct_conflict = m_tx
+                    .input
+                    .iter()
+                    .any(|i| new_inputs.contains(&i.previous_output));
+                let descendant_of_evicted = m_tx
+                    .input
+                    .iter()
+                    .any(|i| evicted_txids.contains(&i.previous_output.txid));
+                if direct_conflict || descendant_of_evicted {
+                    let m_txid = m_tx.compute_txid();
+                    if !replaceable_txids.contains(&m_txid) {
+                        return Err(BtcError::DoubleSpend(conflict_op));
+                    }
+                    evicted.insert(idx);
+                    evicted_txids.insert(m_txid);
+                }
+            }
+
+            // Sum absolute fees of all evicted mempool transactions.
+            let mut evicted_fee_sat: u64 = 0;
+            for (idx, m_tx) in state.mempool.iter().enumerate() {
+                if evicted.contains(&idx) {
+                    let fee = mempool_tx_fee(&state, m_tx)?;
+                    evicted_fee_sat = evicted_fee_sat
+                        .checked_add(fee)
+                        .ok_or_else(|| BtcError::Verification("mempool fee overflow".into()))?;
+                }
+            }
+
+            // Build candidate post-eviction mempool state without mutating `state` until validation passes.
+            let mut remaining_mempool = Vec::with_capacity(state.mempool.len() - evicted.len() + 1);
+            let mut post_mempool_spent: HashSet<OutPoint> = HashSet::new();
+            let mut post_mempool_utxos: BTreeMap<OutPoint, TxOut> = BTreeMap::new();
+            for (idx, m_tx) in state.mempool.iter().enumerate() {
+                if evicted.contains(&idx) {
+                    continue;
+                }
+                let m_txid = m_tx.compute_txid();
+                for txin in &m_tx.input {
+                    post_mempool_spent.insert(txin.previous_output);
+                }
+                for (vout, txout) in m_tx.output.iter().enumerate() {
+                    if !txout.script_pubkey.is_op_return() {
+                        post_mempool_utxos.insert(OutPoint::new(m_txid, vout as u32), txout.clone());
+                    }
+                }
+                remaining_mempool.push(m_tx.clone());
+            }
+
+            let new_fee_sat = validate_tx_against(tx, |outpoint| {
+                if state.spent_outpoints.contains(&outpoint)
+                    || post_mempool_spent.contains(&outpoint)
+                {
+                    return Err(BtcError::DoubleSpend(outpoint));
+                }
+                if let Some(u) = state.utxos.get(&outpoint) {
+                    return Ok(u.txout.clone());
+                }
+                if let Some(txout) = post_mempool_utxos.get(&outpoint) {
+                    return Ok(txout.clone());
+                }
+                Err(BtcError::MissingUtxo(outpoint))
+            })?;
+
+            if new_fee_sat <= evicted_fee_sat {
+                return Err(BtcError::DoubleSpend(conflict_op));
+            }
+
+            tracing::debug!(
+                %txid,
+                evicted = evicted.len(),
+                new_fee_sat,
+                evicted_fee_sat,
+                "SimChain accepted RBF replacement tx into mempool"
+            );
+            for txin in &tx.input {
+                post_mempool_spent.insert(txin.previous_output);
+            }
+            for (vout, txout) in tx.output.iter().enumerate() {
+                if !txout.script_pubkey.is_op_return() {
+                    post_mempool_utxos.insert(OutPoint::new(txid, vout as u32), txout.clone());
+                }
+            }
+            remaining_mempool.push(tx.clone());
+
+            state.mempool = remaining_mempool;
+            state.mempool_spent = post_mempool_spent;
+            state.mempool_utxos = post_mempool_utxos;
+            return Ok(txid);
+        }
+
+        validate_tx_for_mempool(&state, tx)?;
+
         tracing::debug!(%txid, inputs = tx.input.len(), outputs = tx.output.len(), "SimChain accepted tx into mempool");
         for txin in &tx.input {
             state.mempool_spent.insert(txin.previous_output);
@@ -323,7 +460,36 @@ impl SimChain {
     }
 }
 
-fn validate_tx_for_mempool(state: &SimChainState, tx: &Transaction) -> Result<(), BtcError> {
+fn mempool_tx_fee(state: &SimChainState, tx: &Transaction) -> Result<u64, BtcError> {
+    let mut total_in: u64 = 0;
+    for txin in &tx.input {
+        let value = state
+            .utxos
+            .get(&txin.previous_output)
+            .map(|u| u.txout.value.to_sat())
+            .or_else(|| {
+                state
+                    .mempool_utxos
+                    .get(&txin.previous_output)
+                    .map(|o| o.value.to_sat())
+            })
+            .ok_or(BtcError::MissingUtxo(txin.previous_output))?;
+        total_in = total_in
+            .checked_add(value)
+            .ok_or_else(|| BtcError::Verification("input value overflow".into()))?;
+    }
+    let mut total_out: u64 = 0;
+    for txout in &tx.output {
+        total_out = total_out
+            .checked_add(txout.value.to_sat())
+            .ok_or_else(|| BtcError::Verification("output value overflow".into()))?;
+    }
+    total_in
+        .checked_sub(total_out)
+        .ok_or_else(|| BtcError::Verification("mempool tx outputs exceed inputs".into()))
+}
+
+fn validate_tx_for_mempool(state: &SimChainState, tx: &Transaction) -> Result<u64, BtcError> {
     validate_tx_against(
         tx,
         |outpoint| {
@@ -342,7 +508,7 @@ fn validate_tx_for_mempool(state: &SimChainState, tx: &Transaction) -> Result<()
     )
 }
 
-fn validate_tx_against<F>(tx: &Transaction, mut lookup_prevout: F) -> Result<(), BtcError>
+fn validate_tx_against<F>(tx: &Transaction, mut lookup_prevout: F) -> Result<u64, BtcError>
 where
     F: FnMut(OutPoint) -> Result<TxOut, BtcError>,
 {
@@ -436,7 +602,7 @@ where
             })?;
     }
 
-    Ok(())
+    Ok(total_in - total_out)
 }
 
 fn mine_single_block(
@@ -679,12 +845,14 @@ impl SimWallet {
                 )));
             }
 
-            let sighash_type = match signed.inputs[idx].sighash_type {
-                Some(ty) => ty
-                    .ecdsa_hash_ty()
-                    .map_err(|e| BtcError::Psbt(format!("invalid sighash type on input {idx}: {e}")))?,
-                None => EcdsaSighashType::All,
-            };
+            if let Some(ty) = signed.inputs[idx].sighash_type {
+                if ty != PsbtSighashType::from(EcdsaSighashType::All) {
+                    return Err(BtcError::Signing(format!(
+                        "refusing to sign input {idx} with non-SIGHASH_ALL sighash type {ty}"
+                    )));
+                }
+            }
+            let sighash_type = EcdsaSighashType::All;
 
             let sighash = sighash_cache
                 .p2wpkh_signature_hash(idx, &prevout.script_pubkey, prevout.value, sighash_type)
@@ -746,6 +914,13 @@ impl ChainSource for SimChain {
         Box::pin(async move { Ok(SimChain::get_txout(self, outpoint)) })
     }
 
+    fn get_confirmed_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(async move { Ok(SimChain::get_confirmed_txout(self, outpoint)) })
+    }
+
     fn broadcast(
         &self,
         tx: &Transaction,
@@ -789,6 +964,13 @@ impl ChainSource for SimWallet {
         outpoint: OutPoint,
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
         Box::pin(async move { Ok(self.chain.get_txout(outpoint)) })
+    }
+
+    fn get_confirmed_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(async move { Ok(self.chain.get_confirmed_txout(outpoint)) })
     }
 
     fn broadcast(
@@ -1074,8 +1256,8 @@ mod tests {
         // 4. Valid transaction succeeds.
         alice.broadcast(&signed1).await.unwrap();
 
-        // 5. Conflicting mempool double-spend must be rejected.
-        let unsigned2 = build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 98_000)]);
+        // 5. Conflicting mempool double-spend (equal fee, not a valid RBF bump) must be rejected.
+        let unsigned2 = build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 99_000)]);
         let mut psbt2 = Psbt::from_unsigned_tx(unsigned2).unwrap();
         psbt2.inputs[0].witness_utxo = Some(TxOut {
             value: Amount::from_sat(utxo.amount_sat),
@@ -1213,5 +1395,147 @@ mod tests {
         chain.set_feerate_sat_per_vb(0);
         assert_eq!(chain.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
         assert_eq!(wallet.estimate_feerate_sat_per_vb(3).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn sim_wallet_refuses_non_sighash_all_inputs() {
+        let chain = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let alice = chain.new_wallet("alice");
+        let utxo = chain.fund(&alice, 100_000).unwrap();
+        let dest = alice.fresh_address().await.unwrap();
+        let unsigned = build_unsigned_tx(&[utxo.outpoint], &[(dest, 99_000)]);
+
+        for bad_ty in [
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            EcdsaSighashType::Single,
+            EcdsaSighashType::SinglePlusAnyoneCanPay,
+            EcdsaSighashType::AllPlusAnyoneCanPay,
+        ] {
+            let mut psbt = Psbt::from_unsigned_tx(unsigned.clone()).unwrap();
+            psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(bad_ty));
+            let err = alice
+                .sign_psbt_inputs(&psbt, &[utxo.outpoint])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, BtcError::Signing(_)),
+                "expected Signing error for {bad_ty:?}, got: {err}"
+            );
+        }
+
+        // Explicit SIGHASH_ALL is accepted.
+        let mut ok_psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+        ok_psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(EcdsaSighashType::All));
+        let signed = alice
+            .sign_psbt_inputs(&ok_psbt, &[utxo.outpoint])
+            .await
+            .unwrap();
+        assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sim_chain_get_confirmed_txout_and_rbf_replacement() {
+        let chain = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let alice = chain.new_wallet("alice");
+        let bob = chain.new_wallet("bob");
+        let split = crate::SplitBackend::new(chain.clone(), alice.clone());
+
+        let utxo = chain.fund(&alice, 100_000).unwrap();
+        let dest1 = bob.fresh_address().await.unwrap();
+        let dest2 = bob.fresh_address().await.unwrap();
+        let dest3 = bob.fresh_address().await.unwrap();
+
+        let sign_single = |tx: Transaction| {
+            let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+            psbt.inputs[0].witness_utxo = Some(TxOut {
+                value: Amount::from_sat(utxo.amount_sat),
+                script_pubkey: utxo.script_pubkey.clone(),
+            });
+            let signed = alice
+                .sign_psbt_inputs_sync(&psbt, &[utxo.outpoint])
+                .unwrap();
+            finalize_p2wpkh_psbt(&signed).unwrap()
+        };
+
+        // 1. Broadcast initial RBF-signaling tx (1,000 sat fee).
+        let tx1 = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest1.clone(), 99_000)]));
+        let txid1 = chain.broadcast(&tx1).unwrap();
+        assert_eq!(chain.mempool_len(), 1);
+
+        // Mempool-aware get_txout sees it spent, while get_confirmed_txout still sees it unspent.
+        assert!(chain.get_txout(utxo.outpoint).is_none());
+        assert!(chain.get_confirmed_txout(utxo.outpoint).is_some());
+        assert!(alice.get_confirmed_txout(utxo.outpoint).await.unwrap().is_some());
+        assert!(split.get_confirmed_txout(utxo.outpoint).await.unwrap().is_some());
+        // Unconfirmed output of tx1 is NOT returned by get_confirmed_txout.
+        let tx1_out = OutPoint::new(txid1, 0);
+        assert!(chain.get_txout(tx1_out).is_some());
+        assert!(chain.get_confirmed_txout(tx1_out).is_none());
+
+        // 2. Conflicting tx with equal fee (1,000 sat) or lower fee (500 sat) is rejected.
+        let tx_equal = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 99_000)]));
+        assert!(matches!(
+            chain.broadcast(&tx_equal),
+            Err(BtcError::DoubleSpend(op)) if op == utxo.outpoint
+        ));
+        let tx_lower = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest2.clone(), 99_500)]));
+        assert!(matches!(
+            chain.broadcast(&tx_lower),
+            Err(BtcError::DoubleSpend(op)) if op == utxo.outpoint
+        ));
+        assert_eq!(chain.mempool_len(), 1);
+        assert!(chain.get_txout(tx1_out).is_some());
+
+        // 3. Conflicting tx with strictly higher fee (2,500 sat > 1,000 sat) replaces tx1 via RBF.
+        let tx_rbf = sign_single(build_unsigned_tx(&[utxo.outpoint], &[(dest3.clone(), 97_500)]));
+        let txid_rbf = chain.broadcast(&tx_rbf).unwrap();
+        assert_eq!(chain.mempool_len(), 1);
+        assert!(chain.get_txout(tx1_out).is_none());
+        let rbf_out = OutPoint::new(txid_rbf, 0);
+        assert_eq!(
+            chain.get_txout(rbf_out).unwrap().value,
+            Amount::from_sat(97_500)
+        );
+        // Confirmed view still shows original input unspent until mined.
+        assert!(chain.get_confirmed_txout(utxo.outpoint).is_some());
+
+        // 4. Mining confirms the replacement tx and turns confirmed lookup of original input to None.
+        chain.mine(1);
+        assert!(chain.get_confirmed_txout(utxo.outpoint).is_none());
+        assert!(alice.get_confirmed_txout(utxo.outpoint).await.unwrap().is_none());
+        assert_eq!(
+            chain.get_confirmed_txout(rbf_out).unwrap().value,
+            Amount::from_sat(97_500)
+        );
+
+        // 5. Non-RBF transaction (Sequence::MAX) cannot be replaced even with a higher fee.
+        let utxo2 = chain.fund(&alice, 100_000).unwrap();
+        let mut non_rbf_unsigned = build_unsigned_tx(&[utxo2.outpoint], &[(dest1, 99_000)]);
+        non_rbf_unsigned.input[0].sequence = Sequence::MAX;
+        let non_rbf_psbt = Psbt::from_unsigned_tx(non_rbf_unsigned).unwrap();
+        let non_rbf_tx = finalize_p2wpkh_psbt(
+            &alice
+                .sign_psbt_inputs_sync(&non_rbf_psbt, &[utxo2.outpoint])
+                .unwrap(),
+        )
+        .unwrap();
+        chain.broadcast(&non_rbf_tx).unwrap();
+
+        let higher_fee_unsigned = build_unsigned_tx(&[utxo2.outpoint], &[(dest2, 95_000)]);
+        let mut higher_psbt = Psbt::from_unsigned_tx(higher_fee_unsigned).unwrap();
+        higher_psbt.inputs[0].witness_utxo = Some(TxOut {
+            value: Amount::from_sat(utxo2.amount_sat),
+            script_pubkey: utxo2.script_pubkey.clone(),
+        });
+        let higher_tx = finalize_p2wpkh_psbt(
+            &alice
+                .sign_psbt_inputs_sync(&higher_psbt, &[utxo2.outpoint])
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            chain.broadcast(&higher_tx),
+            Err(BtcError::DoubleSpend(op)) if op == utxo2.outpoint
+        ));
     }
 }

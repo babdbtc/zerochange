@@ -387,6 +387,7 @@ pub fn default_maker_config(id: &str) -> MakerConfig {
         fee_ppm: 500,
         min_depth: 1,
         max_expiry_blocks: 60,
+        min_sweep_expiry_blocks: 6,
         min_confirmations: 1,
         modes: vec![
             RoundMode::CoinJoin,

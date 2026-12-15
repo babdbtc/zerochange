@@ -2,7 +2,7 @@
 
 Peer-to-peer Bitcoin **Bidirectional Zero-Change PayJoin** and changeless CoinJoin over [Licash](https://github.com/lichenbtc-org/licash) blind-value ecash `tx-lock`s.
 
-In an ordinary Bitcoin payment or CoinJoin, leftover change outputs leak input-output links (via subset-sum / Common Input Ownership Heuristics) and waste blockspace. `zerochange` moves residual change and maker fees offchain into Licash blind-value ecash notes locked atomically to the Bitcoin transaction via Licash's `tx-lock` primitive—producing strictly **2-in/2-out zero-change PayJoin transactions** (indistinguishable from ordinary spends, requiring no merchant PayJoin server) as well as changeless multi-maker CoinJoins.
+In an ordinary Bitcoin payment or CoinJoin, leftover change outputs leak input-output links (via subset-sum / Common Input Ownership Heuristics) and waste blockspace. `zerochange` moves residual change and maker fees offchain into Licash blind-value ecash notes locked atomically to the Bitcoin transaction via Licash's `tx-lock` primitive—producing strictly **2-output zero-change PayJoin transactions** (indistinguishable from ordinary spends, requiring no merchant PayJoin server) as well as changeless multi-maker CoinJoins.
 
 ## How it works
 
@@ -12,7 +12,7 @@ A taker paying any static Bitcoin address $P$ pairs with a single maker sharing 
 
 - **Change-Sweep (`change_sweep` — Taker has excess onchain BTC, $U_T > P + M$):**
   1. No pre-existing Licash balance is required for the taker.
-  2. The maker contributes any unreserved P2WPKH UTXO $U_M$ and receives a single output $U_M + \Delta_T$ (where $\Delta_T = U_T - P - M$).
+  2. The maker contributes an unreserved P2WPKH UTXO $U_M$ large enough to fund an emergency conflict transaction ($U_M \ge 546 + \text{conflict\_fee\_buffer}$) and receives a single output $U_M + \Delta_T$ (where $\Delta_T = U_T - P - M$).
   3. The maker pre-signs a conflict transaction and creates a reverse Licash `tx-lock` paying the taker $\Delta_T - F_M$ in blind-value ecash.
   4. The taker verifies the `tx-lock` (`Wallet::accept_tx_lock`) and signs its input; the maker signs, finalizes, and broadcasts the **2-output, zero-change** transaction.
   5. Result: the recipient gets $P$, the taker's toxic change disappears into private Licash ecash, and the maker consolidates onchain BTC while earning $F_M$.

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bdk_wallet::bitcoin::bip32::{ChildNumber, Xpriv};
+use bdk_wallet::bitcoin::psbt::PsbtSighashType;
 use bdk_wallet::bitcoin::secp256k1::{Message, PublicKey as SecpPublicKey, Secp256k1, SecretKey};
 use bdk_wallet::bitcoin::sighash::{EcdsaSighashType, SighashCache};
 use bdk_wallet::bitcoin::{
@@ -473,12 +474,14 @@ impl BdkWallet {
                 .key_for_keychain(keychain)
                 .derive_keypair(derivation_index, Some(&prevout.script_pubkey))?;
 
-            let sighash_type = match signed.inputs[idx].sighash_type {
-                Some(ty) => ty.ecdsa_hash_ty().map_err(|e| {
-                    BtcError::Psbt(format!("invalid sighash type on input {idx}: {e}"))
-                })?,
-                None => EcdsaSighashType::All,
-            };
+            if let Some(ty) = signed.inputs[idx].sighash_type {
+                if ty != PsbtSighashType::from(EcdsaSighashType::All) {
+                    return Err(BtcError::Signing(format!(
+                        "refusing to sign input {idx} with non-SIGHASH_ALL sighash type {ty}"
+                    )));
+                }
+            }
+            let sighash_type = EcdsaSighashType::All;
 
             let sighash = sighash_cache
                 .p2wpkh_signature_hash(idx, &prevout.script_pubkey, prevout.value, sighash_type)
@@ -633,5 +636,53 @@ mod tests {
         assert!(
             BdkWallet::open(Network::Regtest, watch_only, &int, Some(&dir.path().join("w"))).is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn bdk_wallet_refuses_non_sighash_all_inputs() {
+        let (ext, int) = BdkWallet::generate_descriptors(Network::Regtest).unwrap();
+        let bdk = BdkWallet::open(Network::Regtest, &ext, &int, None).unwrap();
+
+        let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+        let addr = bdk.fresh_address().await.unwrap();
+        let recipient = bdk.fresh_address().await.unwrap();
+        let op = sim.fund_address(&addr, 100_000).unwrap();
+        bdk.sync_from_sim(&sim).unwrap();
+
+        let unsigned = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: op,
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(99_000),
+                script_pubkey: recipient.script_pubkey(),
+            }],
+        };
+
+        for bad_ty in [
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            EcdsaSighashType::Single,
+            EcdsaSighashType::SinglePlusAnyoneCanPay,
+            EcdsaSighashType::AllPlusAnyoneCanPay,
+        ] {
+            let mut psbt = Psbt::from_unsigned_tx(unsigned.clone()).unwrap();
+            psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(bad_ty));
+            let err = bdk.sign_psbt_inputs(&psbt, &[op]).await.unwrap_err();
+            assert!(
+                matches!(err, BtcError::Signing(_)),
+                "expected Signing error for {bad_ty:?}, got: {err}"
+            );
+        }
+
+        // Explicit SIGHASH_ALL is still accepted.
+        let mut ok_psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+        ok_psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(EcdsaSighashType::All));
+        let signed = bdk.sign_psbt_inputs(&ok_psbt, &[op]).await.unwrap();
+        assert_eq!(signed.inputs[0].partial_sigs.len(), 1);
     }
 }

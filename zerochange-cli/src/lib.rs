@@ -172,6 +172,15 @@ impl ChainSource for CliBitcoinBackend {
         }
     }
 
+    fn get_confirmed_txout(
+        &self,
+        outpoint: bitcoin::OutPoint,
+    ) -> BoxFuture<'_, Result<Option<bitcoin::TxOut>, BtcError>> {
+        match self {
+            Self::CoreRpc(rpc) | Self::Bdk { rpc, .. } => rpc.get_confirmed_txout(outpoint),
+        }
+    }
+
     fn broadcast(
         &self,
         tx: &bitcoin::Transaction,

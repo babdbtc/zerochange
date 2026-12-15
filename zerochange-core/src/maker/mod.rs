@@ -15,10 +15,11 @@ use licash::address::Address as LicashAddress;
 use licash_wallet::{Lock, LockState, Msat, Transport, TxExpected, TxLockTerms, TxOwed, Wallet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zerochange_btc::BitcoinBackend;
+use zerochange_btc::{BitcoinBackend, BtcError};
 use zerochange_proto::{
-    build_conflict_tx, estimate_p2wpkh_tx_vbytes, merge_and_finalize_p2wpkh_psbt, psbt_from_base64,
-    psbt_to_base64, verify_maker_psbt, verify_sweep_payjoin_psbt, AbortRequest, AbortResponse,
+    build_conflict_tx, estimate_p2wpkh_psbt_vbytes, estimate_p2wpkh_tx_vbytes,
+    merge_and_finalize_p2wpkh_psbt, psbt_from_base64, psbt_to_base64,
+    verify_maker_psbt_with_policy, verify_sweep_payjoin_psbt, AbortRequest, AbortResponse,
     FillRequest, MakerFillResponse, MakerOffer, RoundMode, SignRequest, SignResponse,
     SweepFinalizeRequest, SweepFinalizeResponse, SweepLockRequest, SweepLockResponse, UtxoRef,
     DUST_LIMIT_SAT,
@@ -37,6 +38,21 @@ fn default_sweep_sign_timeout_secs() -> u64 {
     60
 }
 
+fn default_min_sweep_expiry_blocks() -> u32 {
+    6
+}
+
+/// Minimum blocks before `lock_expiry` at which the Maker stops waiting for an unconfirmed
+/// Change-Sweep PayJoin transaction and broadcasts its pre-signed conflict transaction.
+const SWEEP_EXPIRY_SAFETY_MARGIN_BLOCKS: u32 = 2;
+
+/// Maximum additional depth blocks above `min_allowed_depth` accepted in `ChangeSweep`.
+const MAX_SWEEP_EXTRA_DEPTH_BLOCKS: u32 = 24;
+
+/// Maximum accepted Change-Sweep PayJoin miner feerate (sat/vB), matching Bitcoin Core's
+/// default 0.10 BTC/kvB `maxfeerate` ceiling.
+const MAX_SWEEP_MINER_FEERATE_SAT_PER_VB: u64 = 10_000;
+
 /// Static configuration for a ZeroChange Maker node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MakerConfig {
@@ -54,6 +70,11 @@ pub struct MakerConfig {
     pub fee_ppm: u64,
     pub min_depth: u32,
     pub max_expiry_blocks: u32,
+    /// Minimum blocks above the hub's scanned tip height required for outgoing
+    /// [`RoundMode::ChangeSweep`] `tx-lock` expiry (clamped to `>= 2` so the conflict-sighting
+    /// window `(start, expiry)` is never empty).
+    #[serde(default = "default_min_sweep_expiry_blocks")]
+    pub min_sweep_expiry_blocks: u32,
     pub min_confirmations: u32,
     pub modes: Vec<RoundMode>,
     pub require_podle: bool,
@@ -104,6 +125,7 @@ impl Default for MakerConfig {
             fee_ppm: 500,
             min_depth: 1,
             max_expiry_blocks: 60,
+            min_sweep_expiry_blocks: default_min_sweep_expiry_blocks(),
             min_confirmations: 1,
             modes: vec![
                 RoundMode::CoinJoin,
@@ -208,8 +230,12 @@ pub(crate) enum RoundStatus {
     Signing,
     /// Incoming `tx-lock` has been accepted and persisted; UTXOs stay locked until on-chain settlement.
     Signed { lock_id: String },
-    /// Outgoing Change-Sweep persisted in `Locking` before crash without a resolved `lock_id` yet;
-    /// UTXOs stay locked until `poll_outgoing_sweeps` resolves the lock state.
+    /// Change-Sweep Step 2 (`sweep/lock`) has persisted `Locking` to SQLite and is actively
+    /// calling `Wallet::lock_tx`. Blocks abort, expiry pruning, and concurrent `poll_outgoing_sweeps`;
+    /// rolls into `SweepLocking` (never `Reserved`) if cancelled.
+    SweepLockingInFlight,
+    /// Outgoing Change-Sweep persisted in `Locking` before crash or cancellation without a
+    /// resolved `lock_id` yet; UTXOs stay locked until `poll_outgoing_sweeps` resolves the lock state.
     SweepLocking,
     /// Outgoing Change-Sweep `tx-lock` has been created and persisted; awaiting Taker's
     /// `SweepFinalizeRequest` or Maker conflict-tx recovery after `sign_deadline`.
@@ -235,6 +261,7 @@ pub(crate) struct ReservedRound {
     pub(crate) abort_token: String,
     pub(crate) expires_at: u64,
     pub(crate) podle_outpoint: Option<OutPoint>,
+    pub(crate) exact_output_count: Option<usize>,
     pub(crate) status: RoundStatus,
 }
 
@@ -273,16 +300,19 @@ impl MakerState {
     }
 
     fn reserved_outgoing_ecash_sat(&self) -> u64 {
-        // Count only pre-lock `ChangeSweep` reservations (`Reserved`, `Signing`, and unresolved
-        // `SweepLocking`); once `SweepLocked`, `licash-wallet` has already deducted the lock from
-        // `wallet.balance().available`.
+        // Count only pre-lock `ChangeSweep` reservations (`Reserved`, `Signing`,
+        // `SweepLockingInFlight`, and unresolved `SweepLocking`); once `SweepLocked`,
+        // `licash-wallet` has already deducted the lock from `wallet.balance().available`.
         self.reserved_rounds
             .values()
             .filter(|r| {
                 r.mode == RoundMode::ChangeSweep
                     && matches!(
                         r.status,
-                        RoundStatus::Reserved | RoundStatus::Signing | RoundStatus::SweepLocking
+                        RoundStatus::Reserved
+                            | RoundStatus::Signing
+                            | RoundStatus::SweepLockingInFlight
+                            | RoundStatus::SweepLocking
                     )
             })
             .fold(0u64, |acc, r| {
@@ -302,14 +332,31 @@ impl MakerState {
             return;
         }
 
-        if let Err(err) = self.store.delete_rounds(&expired_ids) {
-            tracing::warn!(%err, "failed to prune expired reservations from state DB");
-        }
+        let deleted_ids = match self.store.delete_rounds(&expired_ids) {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::warn!(%err, "failed to prune expired reservations from state DB");
+                return;
+            }
+        };
 
-        for id in expired_ids {
+        for id in deleted_ids {
+            if !self
+                .reserved_rounds
+                .get(&id)
+                .is_some_and(|r| matches!(r.status, RoundStatus::Reserved))
+            {
+                continue;
+            }
             if let Some(round) = self.reserved_rounds.remove(&id) {
                 for op in round.outpoints {
-                    self.reserved_outpoints.remove(&op);
+                    let still_referenced = self
+                        .reserved_rounds
+                        .values()
+                        .any(|r| r.outpoints.contains(&op));
+                    if !still_referenced {
+                        self.reserved_outpoints.remove(&op);
+                    }
                 }
                 tracing::info!(round_id = %id, "Maker pruned expired unsigned reservation");
             }
@@ -381,6 +428,45 @@ impl Drop for SigningGuard<'_> {
             if let Some(entry) = state.reserved_rounds.get_mut(&self.round_id) {
                 if matches!(entry.status, RoundStatus::Signing) {
                     entry.status = RoundStatus::Reserved;
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that transitions a round from `RoundStatus::SweepLockingInFlight` to
+/// `RoundStatus::SweepLocking` (NEVER back to `RoundStatus::Reserved`) if
+/// `handle_sweep_lock_request` is cancelled or exits unexpectedly while `Wallet::lock_tx` is
+/// in flight. This keeps the UTXO reserved and allows `poll_outgoing_sweeps` to recover it.
+struct SweepLockingGuard<'a> {
+    state: &'a Mutex<MakerState>,
+    round_id: String,
+    armed: bool,
+}
+
+impl<'a> SweepLockingGuard<'a> {
+    fn new(state: &'a Mutex<MakerState>, round_id: String) -> Self {
+        Self {
+            state,
+            round_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SweepLockingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(entry) = state.reserved_rounds.get_mut(&self.round_id) {
+                if matches!(entry.status, RoundStatus::SweepLockingInFlight) {
+                    entry.status = RoundStatus::SweepLocking;
                 }
             }
         }
@@ -586,18 +672,18 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
 
     /// Returns remaining ecash-change headroom in satoshis from the configured [`HeadroomProvider`].
     pub fn available_headroom_sat(&self) -> u64 {
-        let hub_balance_sat = self.hub_balance_sat();
         let mut state = self.state.lock().expect("MakerService state lock poisoned");
         state.prune_expired_locked(now_unix_secs());
+        let hub_balance_sat = self.hub_balance_sat();
         self.compute_headroom_locked(&state, hub_balance_sat)
     }
 
     /// Returns remaining spendable ecash in satoshis available for new outgoing
     /// [`RoundMode::ChangeSweep`] rounds.
     pub fn available_ecash_spend_sat(&self) -> u64 {
-        let hub_available_sat = self.hub_available_spend_sat();
         let mut state = self.state.lock().expect("MakerService state lock poisoned");
         state.prune_expired_locked(now_unix_secs());
+        let hub_available_sat = self.hub_available_spend_sat();
         self.compute_ecash_spend_locked(&state, hub_available_sat)
     }
 
@@ -632,7 +718,18 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
     /// newly settled incoming [`TxOwed`].
     pub async fn poll_settlements(&self) -> Result<Vec<TxOwed>, CoreError> {
         self.prune_expired();
-        let owed_list = self.wallet.owed_tx_locks()?;
+        let owed_list = match self.wallet.owed_tx_locks() {
+            Ok(list) => list,
+            Err(err) => {
+                tracing::warn!(
+                    maker_id = %self.config.maker_id,
+                    %err,
+                    "failed to list owed tx-locks during poll_settlements; still polling outgoing sweeps"
+                );
+                let _ = self.poll_outgoing_sweeps().await;
+                return Err(err.into());
+            }
+        };
         let mut newly_settled = Vec::new();
 
         for owed in owed_list {
@@ -642,17 +739,36 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 state.remove_finished_rounds_for_lock(&owed.id);
                 continue;
             }
-            let updated = self.wallet.follow_owed_tx_lock(&owed.id).await?;
-            if updated.settled.is_some() {
-                let mut state = self.state.lock().expect("MakerService state lock poisoned");
-                state.pending_owed.remove(&updated.id);
-                state.remove_finished_rounds_for_lock(&updated.id);
-                newly_settled.push(updated);
+            match self.wallet.follow_owed_tx_lock(&owed.id).await {
+                Ok(updated) => {
+                    if updated.settled.is_some() {
+                        let mut state = self.state.lock().expect("MakerService state lock poisoned");
+                        state.pending_owed.remove(&updated.id);
+                        state.remove_finished_rounds_for_lock(&updated.id);
+                        newly_settled.push(updated);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        maker_id = %self.config.maker_id,
+                        lock_id = %owed.id,
+                        %err,
+                        "failed to follow owed tx-lock during poll_settlements; continuing"
+                    );
+                    continue;
+                }
             }
         }
 
-        // Advance and recover any active outgoing Change-Sweep locks as well.
-        self.poll_outgoing_sweeps().await?;
+        // Always advance and recover any active outgoing Change-Sweep locks even if one or
+        // more incoming owed locks failed to poll.
+        if let Err(err) = self.poll_outgoing_sweeps().await {
+            tracing::warn!(
+                maker_id = %self.config.maker_id,
+                %err,
+                "failed to poll outgoing Change-Sweep locks during poll_settlements"
+            );
+        }
 
         Ok(newly_settled)
     }
@@ -660,22 +776,62 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
     /// Polls and recovers all active outgoing Change-Sweep `tx-lock`s.
     ///
     /// For each active sweep:
+    /// - Skips rounds with an in-flight RPC handler (`Signing`, `SweepLockingInFlight`,
+    ///   `SweepFinalizing`) to avoid racing `Wallet::lock_tx` or finalization.
     /// - Resolves missing `lock_id` from `Wallet::locks()`, abandoning the sweep and freeing the
     ///   UTXO if no lock exists in the wallet.
     /// - Queries hub settlement via `Wallet::follow_lock`, marking `Paid`, `Refunded`, or
     ///   `Abandoned` terminally and releasing reserved UTXOs.
-    /// - For `Finalized` (or evicted `Broadcast`) sweeps whose conflict input is still unspent,
-    ///   (re-)broadcasts the finalized PayJoin tx, falling back to the pre-signed conflict tx on
-    ///   broadcast error.
-    /// - For `Locking` / `Locked` sweeps past `sign_deadline` whose conflict input is still
-    ///   unspent, broadcasts the Maker's pre-signed conflict tx so the outgoing lock refunds.
-    /// - For `ConflictBroadcast` sweeps whose conflict input is still unspent, re-broadcasts the
-    ///   pre-signed conflict tx.
+    /// - For `Finalized` / `Broadcast` sweeps whose conflict input is still unconfirmed near
+    ///   `lock_expiry`, immediately RBF-broadcasts the pre-signed conflict tx before expiry.
+    /// - For `Finalized` (or evicted `Broadcast`) sweeps whose conflict input is still unspent
+    ///   well before `lock_expiry`, (re-)broadcasts the finalized PayJoin tx, falling back to
+    ///   the pre-signed conflict tx on broadcast error.
+    /// - For `Locking` / `Locked` sweeps past `sign_deadline` or approaching `lock_expiry`,
+    ///   broadcasts the Maker's pre-signed conflict tx so the outgoing lock refunds.
+    /// - For `ConflictBroadcast` sweeps whose conflict input is still unspent (or unconfirmed
+    ///   near `lock_expiry`), re-broadcasts the pre-signed conflict tx.
+    ///
+    /// Errors on individual sweeps are recorded in SQLite and logged without blocking newer
+    /// sweeps from polling or broadcasting conflict transactions on time.
     pub async fn poll_outgoing_sweeps(&self) -> Result<Vec<OutgoingSweepUpdate>, CoreError> {
         let active = self.active_outgoing_sweeps()?;
         let mut updates = Vec::with_capacity(active.len());
         for sweep in active {
-            updates.push(self.poll_single_outgoing_sweep(sweep).await?);
+            let round_id = sweep.round_id.clone();
+            let in_flight = {
+                let state = self.state.lock().expect("MakerService state lock poisoned");
+                state.reserved_rounds.get(&round_id).is_some_and(|r| {
+                    matches!(
+                        r.status,
+                        RoundStatus::Signing
+                            | RoundStatus::SweepLockingInFlight
+                            | RoundStatus::SweepFinalizing { .. }
+                    )
+                })
+            };
+            if in_flight {
+                tracing::debug!(
+                    maker_id = %self.config.maker_id,
+                    %round_id,
+                    "skipping outgoing Change-Sweep while RPC handler is in flight"
+                );
+                continue;
+            }
+            match self.poll_single_outgoing_sweep(sweep).await {
+                Ok(update) => updates.push(update),
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    tracing::warn!(
+                        maker_id = %self.config.maker_id,
+                        %round_id,
+                        %err,
+                        "failed to poll outgoing Change-Sweep; recording error and continuing"
+                    );
+                    let state = self.state.lock().expect("MakerService state lock poisoned");
+                    let _ = state.store.record_error(&round_id, &err_msg);
+                }
+            }
         }
         Ok(updates)
     }
@@ -815,12 +971,64 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             }
         }
 
-        // 3. The lock is live on the hub (`LockState::Locked`). Check whether the Maker's
-        //    conflict input is still unspent in both confirmed blocks and the mempool.
+        // 3. The lock is live on the hub (`LockState::Locked`). Check chain height and whether
+        //    the Maker's conflict input is unspent in mempool+chain (`input_unspent`) and/or
+        //    still unconfirmed on-chain (`confirmed_unspent`).
+        let tip_height = self.btc.tip().await?.height;
         let input_unspent = self.btc.get_txout(sweep.conflict_input).await?.is_some();
+        let confirmed_unspent = self
+            .btc
+            .get_confirmed_txout(sweep.conflict_input)
+            .await?
+            .is_some();
+        let near_expiry =
+            tip_height >= sweep.lock_expiry.saturating_sub(SWEEP_EXPIRY_SAFETY_MARGIN_BLOCKS);
 
         match sweep.state {
             OutgoingSweepState::Finalized | OutgoingSweepState::Broadcast => {
+                if confirmed_unspent && near_expiry {
+                    tracing::warn!(
+                        maker_id = %self.config.maker_id,
+                        %round_id,
+                        %lock_id,
+                        tip_height,
+                        lock_expiry = sweep.lock_expiry,
+                        conflict_txid = %sweep.conflict_txid,
+                        "sweep PayJoin still unconfirmed near lock_expiry; broadcasting pre-signed RBF conflict tx"
+                    );
+                    let conflict_tx =
+                        decode_stored_tx(&sweep.conflict_tx_hex, "maker conflict")?;
+                    match self.btc.broadcast(&conflict_tx).await {
+                        Ok(_) => {}
+                        Err(err) if is_tx_already_known_error(&err) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    let reason = format!(
+                        "sweep payjoin still unconfirmed at height {tip_height} near lock_expiry ({}); broadcast pre-signed conflict tx",
+                        sweep.lock_expiry
+                    );
+                    let mut state = self.state.lock().expect("MakerService state lock poisoned");
+                    state
+                        .store
+                        .mark_conflict_broadcast(&round_id, Some(&reason))?;
+                    if let Some(entry) = state.reserved_rounds.get_mut(&round_id) {
+                        entry.status = RoundStatus::SweepFinalized {
+                            lock_id: lock_id.clone(),
+                        };
+                    }
+                    return Ok(OutgoingSweepUpdate {
+                        round_id,
+                        payjoin_txid: sweep.payjoin_txid,
+                        conflict_txid: sweep.conflict_txid,
+                        previous_state,
+                        current_state: OutgoingSweepState::ConflictBroadcast,
+                        action: OutgoingSweepAction::BroadcastConflict {
+                            lock_id,
+                            conflict_txid: sweep.conflict_txid.to_string(),
+                        },
+                    });
+                }
+
                 if input_unspent {
                     if let Some(final_hex) = sweep.final_tx_hex.as_deref() {
                         let final_tx = decode_stored_tx(final_hex, "finalized sweep payjoin")?;
@@ -841,6 +1049,22 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                                     },
                                 });
                             }
+                            Err(err) if is_tx_already_known_error(&err) => {
+                                let state =
+                                    self.state.lock().expect("MakerService state lock poisoned");
+                                state.store.mark_broadcast(&round_id)?;
+                                return Ok(OutgoingSweepUpdate {
+                                    round_id,
+                                    payjoin_txid: sweep.payjoin_txid,
+                                    conflict_txid: sweep.conflict_txid,
+                                    previous_state,
+                                    current_state: OutgoingSweepState::Broadcast,
+                                    action: OutgoingSweepAction::AwaitingSettlement {
+                                        lock_id,
+                                        state: OutgoingSweepState::Broadcast,
+                                    },
+                                });
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     maker_id = %self.config.maker_id,
@@ -851,7 +1075,11 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                                 );
                                 let conflict_tx =
                                     decode_stored_tx(&sweep.conflict_tx_hex, "maker conflict")?;
-                                self.btc.broadcast(&conflict_tx).await?;
+                                match self.btc.broadcast(&conflict_tx).await {
+                                    Ok(_) => {}
+                                    Err(c_err) if is_tx_already_known_error(&c_err) => {}
+                                    Err(c_err) => return Err(c_err.into()),
+                                }
                                 let reason = format!(
                                     "finalized sweep payjoin broadcast failed during recovery ({err}); broadcast pre-signed conflict tx"
                                 );
@@ -882,7 +1110,11 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
 
                     // Defensive fallback if `final_tx_hex` was absent in a `Finalized`/`Broadcast` row.
                     let conflict_tx = decode_stored_tx(&sweep.conflict_tx_hex, "maker conflict")?;
-                    self.btc.broadcast(&conflict_tx).await?;
+                    match self.btc.broadcast(&conflict_tx).await {
+                        Ok(_) => {}
+                        Err(err) if is_tx_already_known_error(&err) => {}
+                        Err(err) => return Err(err.into()),
+                    }
                     let mut state = self.state.lock().expect("MakerService state lock poisoned");
                     state.store.mark_conflict_broadcast(
                         &round_id,
@@ -924,14 +1156,28 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             }
             OutgoingSweepState::Locking | OutgoingSweepState::Locked => {
                 let now = now_unix_secs();
-                if input_unspent && now >= sweep.sign_deadline {
+                if (input_unspent || confirmed_unspent)
+                    && (now >= sweep.sign_deadline || near_expiry)
+                {
                     let conflict_tx = decode_stored_tx(&sweep.conflict_tx_hex, "maker conflict")?;
-                    self.btc.broadcast(&conflict_tx).await?;
+                    match self.btc.broadcast(&conflict_tx).await {
+                        Ok(_) => {}
+                        Err(err) if is_tx_already_known_error(&err) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                    let reason = if near_expiry {
+                        format!(
+                            "sweep lock_expiry ({}) approaching at height {tip_height}; broadcast pre-signed maker conflict tx",
+                            sweep.lock_expiry
+                        )
+                    } else {
+                        "sweep sign deadline expired; broadcast pre-signed maker conflict tx"
+                            .to_string()
+                    };
                     let mut state = self.state.lock().expect("MakerService state lock poisoned");
-                    state.store.mark_conflict_broadcast(
-                        &round_id,
-                        Some("sweep sign deadline expired; broadcast pre-signed maker conflict tx"),
-                    )?;
+                    state
+                        .store
+                        .mark_conflict_broadcast(&round_id, Some(&reason))?;
                     if let Some(entry) = state.reserved_rounds.get_mut(&round_id) {
                         entry.status = RoundStatus::SweepFinalized {
                             lock_id: lock_id.clone(),
@@ -941,8 +1187,10 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                         maker_id = %self.config.maker_id,
                         %round_id,
                         %lock_id,
+                        tip_height,
+                        lock_expiry = sweep.lock_expiry,
                         conflict_txid = %sweep.conflict_txid,
-                        "Change-Sweep sign_deadline elapsed without Taker finalization; broadcast Maker conflict tx"
+                        "Change-Sweep sign_deadline or lock_expiry threshold reached without Taker finalization; broadcast Maker conflict tx"
                     );
                     Ok(OutgoingSweepUpdate {
                         round_id,
@@ -970,20 +1218,38 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 }
             }
             OutgoingSweepState::ConflictBroadcast => {
-                if input_unspent {
+                if input_unspent || (confirmed_unspent && near_expiry) {
                     let conflict_tx = decode_stored_tx(&sweep.conflict_tx_hex, "maker conflict")?;
-                    self.btc.broadcast(&conflict_tx).await?;
-                    Ok(OutgoingSweepUpdate {
-                        round_id,
-                        payjoin_txid: sweep.payjoin_txid,
-                        conflict_txid: sweep.conflict_txid,
-                        previous_state,
-                        current_state: OutgoingSweepState::ConflictBroadcast,
-                        action: OutgoingSweepAction::BroadcastConflict {
-                            lock_id,
-                            conflict_txid: sweep.conflict_txid.to_string(),
-                        },
-                    })
+                    match self.btc.broadcast(&conflict_tx).await {
+                        Ok(_) => Ok(OutgoingSweepUpdate {
+                            round_id,
+                            payjoin_txid: sweep.payjoin_txid,
+                            conflict_txid: sweep.conflict_txid,
+                            previous_state,
+                            current_state: OutgoingSweepState::ConflictBroadcast,
+                            action: OutgoingSweepAction::BroadcastConflict {
+                                lock_id,
+                                conflict_txid: sweep.conflict_txid.to_string(),
+                            },
+                        }),
+                        Err(err)
+                            if is_tx_already_known_error(&err)
+                                || (!input_unspent && matches!(err, BtcError::DoubleSpend(_))) =>
+                        {
+                            Ok(OutgoingSweepUpdate {
+                                round_id,
+                                payjoin_txid: sweep.payjoin_txid,
+                                conflict_txid: sweep.conflict_txid,
+                                previous_state,
+                                current_state: OutgoingSweepState::ConflictBroadcast,
+                                action: OutgoingSweepAction::AwaitingSettlement {
+                                    lock_id,
+                                    state: OutgoingSweepState::ConflictBroadcast,
+                                },
+                            })
+                        }
+                        Err(err) => Err(err.into()),
+                    }
                 } else {
                     Ok(OutgoingSweepUpdate {
                         round_id,
@@ -1077,11 +1343,34 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     )));
                 }
                 let payout_sat = delta_sat - fee_sat;
-                let min_conflict_fee = self
-                    .config
-                    .conflict_fee_sat
-                    .unwrap_or_else(|| estimate_p2wpkh_tx_vbytes(1, 1).max(200));
-                let min_utxo_sat = DUST_LIMIT_SAT.saturating_add(min_conflict_fee);
+                let conflict_vbytes = estimate_p2wpkh_tx_vbytes(1, 1);
+                let min_conflict_fee_with_buffer = match self.config.conflict_fee_sat {
+                    Some(explicit) => {
+                        if explicit < conflict_vbytes {
+                            return Err(MakerReject::conflict(format!(
+                                "configured conflict_fee_sat ({explicit} sat) is below minimum conflict fee ({conflict_vbytes} sat)"
+                            )));
+                        }
+                        explicit
+                    }
+                    None => {
+                        let conflict_feerate = self
+                            .btc
+                            .estimate_feerate_sat_per_vb(2)
+                            .await
+                            .unwrap_or(2)
+                            .max(1);
+                        let dynamic_conflict_fee = conflict_vbytes
+                            .saturating_mul(conflict_feerate)
+                            .max(conflict_vbytes);
+                        // Include a 2-in/2-out PayJoin fee buffer so the selected UTXO can also
+                        // afford RBF replacement of a stuck PayJoin tx near `lock_expiry`.
+                        let rbf_payjoin_buffer =
+                            estimate_p2wpkh_tx_vbytes(2, 2).saturating_mul(conflict_feerate);
+                        dynamic_conflict_fee.saturating_add(rbf_payjoin_buffer)
+                    }
+                };
+                let min_utxo_sat = DUST_LIMIT_SAT.saturating_add(min_conflict_fee_with_buffer);
                 FillPlan::ChangeSweep {
                     delta_sat,
                     fee_sat,
@@ -1180,10 +1469,9 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             .await
             .map_err(|e| MakerReject::internal(format!("failed to list unspent UTXOs: {e}")))?;
 
-        let hub_balance_sat = self.hub_balance_sat();
-        let hub_available_spend_sat = self.hub_available_spend_sat();
-
         // Fast pre-check before allocating a fresh Bitcoin address.
+        // Read wallet balance inside `self.state.lock()` (synchronous local SQLite read,
+        // never across `.await`) to avoid TOCTOU races with concurrent `lock_tx` transitions.
         {
             let mut state = self.state.lock().expect("MakerService state lock poisoned");
             state.prune_expired_locked(now_unix_secs());
@@ -1200,6 +1488,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             }
             match plan {
                 FillPlan::EqualDenom { equal_sat, fee_sat } => {
+                    let hub_balance_sat = self.hub_balance_sat();
                     let headroom = self.compute_headroom_locked(&state, hub_balance_sat);
                     if select_smallest_utxo(
                         &utxos,
@@ -1220,6 +1509,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     payout_sat,
                     ..
                 } => {
+                    let hub_balance_sat = self.hub_balance_sat();
                     let headroom = self.compute_headroom_locked(&state, hub_balance_sat);
                     if payout_sat > headroom {
                         return Err(MakerReject::unprocessable(format!(
@@ -1240,6 +1530,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     min_utxo_sat,
                     ..
                 } => {
+                    let hub_available_spend_sat = self.hub_available_spend_sat();
                     let spendable =
                         self.compute_ecash_spend_locked(&state, hub_available_spend_sat);
                     if payout_sat > spendable {
@@ -1269,8 +1560,6 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         let licash_address = self.wallet.address();
         let licash_address_hex = hex::encode(licash_address.to_bytes());
         let abort_token = Uuid::new_v4().to_string();
-        let hub_balance_sat = self.hub_balance_sat();
-        let hub_available_spend_sat = self.hub_available_spend_sat();
 
         // Atomic reservation under mutex + SQLite transaction.
         let (utxo_ref, maker_output_sat, excess_sat, fee_sat) = {
@@ -1290,8 +1579,9 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 }
             }
 
-            let (chosen, maker_output_sat, excess_sat, fee_sat) = match plan {
+            let (chosen, maker_output_sat, excess_sat, fee_sat, exact_output_count) = match plan {
                 FillPlan::EqualDenom { equal_sat, fee_sat } => {
+                    let hub_balance_sat = self.hub_balance_sat();
                     let headroom = self.compute_headroom_locked(&state, hub_balance_sat);
                     let Some(chosen) = select_smallest_utxo(
                         &utxos,
@@ -1305,13 +1595,14 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                         )));
                     };
                     let excess_sat = chosen.amount_sat - equal_sat;
-                    (chosen, equal_sat, excess_sat, fee_sat)
+                    (chosen, equal_sat, excess_sat, fee_sat, None)
                 }
                 FillPlan::TopUp {
                     delta_sat,
                     fee_sat,
                     payout_sat,
                 } => {
+                    let hub_balance_sat = self.hub_balance_sat();
                     let headroom = self.compute_headroom_locked(&state, hub_balance_sat);
                     if payout_sat > headroom {
                         return Err(MakerReject::unprocessable(format!(
@@ -1326,7 +1617,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                         )));
                     };
                     let maker_output_sat = chosen.amount_sat - delta_sat;
-                    (chosen, maker_output_sat, delta_sat, fee_sat)
+                    (chosen, maker_output_sat, delta_sat, fee_sat, Some(2))
                 }
                 FillPlan::ChangeSweep {
                     delta_sat,
@@ -1334,6 +1625,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     payout_sat,
                     min_utxo_sat,
                 } => {
+                    let hub_available_spend_sat = self.hub_available_spend_sat();
                     let spendable =
                         self.compute_ecash_spend_locked(&state, hub_available_spend_sat);
                     if payout_sat > spendable {
@@ -1354,7 +1646,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     let maker_output_sat = chosen.amount_sat.checked_add(delta_sat).ok_or_else(
                         || MakerReject::bad_request("change_sweep maker_output_sat overflow"),
                     )?;
-                    (chosen, maker_output_sat, delta_sat, fee_sat)
+                    (chosen, maker_output_sat, delta_sat, fee_sat, Some(2))
                 }
             };
 
@@ -1385,6 +1677,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     expires_at,
                     podle_commitment,
                     podle_outpoint,
+                    exact_output_count,
                     now,
                 )
                 .map_err(|e| {
@@ -1409,6 +1702,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     abort_token: abort_token.clone(),
                     expires_at,
                     podle_outpoint,
+                    exact_output_count,
                     status: RoundStatus::Reserved,
                 },
             );
@@ -1471,6 +1765,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     )));
                 }
                 RoundStatus::Signed { .. }
+                | RoundStatus::SweepLockingInFlight
                 | RoundStatus::SweepLocking
                 | RoundStatus::SweepLocked { .. }
                 | RoundStatus::SweepFinalizing { .. }
@@ -1509,12 +1804,19 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         let handover_bytes = hex::decode(&req.tx_handover_hex)
             .map_err(|e| MakerReject::bad_request(format!("invalid tx_handover_hex: {e}")))?;
 
-        let (txid, _stripped) = verify_maker_psbt(
+        let min_equal_outputs = match round.mode {
+            RoundMode::CoinJoin => 2,
+            RoundMode::PayJoin | RoundMode::ChangeSweep => 1,
+        };
+        let (txid, _stripped) = verify_maker_psbt_with_policy(
             &psbt,
             round.mode,
             round.equal_sat,
             &round.inputs,
             &round.equal_address,
+            min_equal_outputs,
+            round.podle_outpoint,
+            round.exact_output_count,
         )
         .map_err(|e| MakerReject::bad_request(format!("PSBT verification failed: {e}")))?;
 
@@ -1662,7 +1964,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 )));
             }
             match &round.status {
-                RoundStatus::Signing => {
+                RoundStatus::Signing | RoundStatus::SweepLockingInFlight => {
                     return Err(MakerReject::conflict(format!(
                         "round '{}' is already locking",
                         req.round_id
@@ -1776,13 +2078,25 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             )));
         }
         let miner_fee_sat = sum_inputs_sat - sum_outputs_sat;
-        let min_fee_sat = estimate_p2wpkh_tx_vbytes(
-            psbt.unsigned_tx.input.len(),
-            psbt.unsigned_tx.output.len(),
-        );
+        let psbt_vbytes = estimate_p2wpkh_psbt_vbytes(&psbt);
+        let live_feerate = self
+            .btc
+            .estimate_feerate_sat_per_vb(6)
+            .await
+            .map_err(|e| {
+                MakerReject::internal(format!("failed to estimate confirmation feerate: {e}"))
+            })?
+            .max(1);
+        let min_fee_sat = psbt_vbytes.saturating_mul(live_feerate);
         if miner_fee_sat < min_fee_sat {
             return Err(MakerReject::bad_request(format!(
-                "PSBT miner fee ({miner_fee_sat} sat) is below minimum 1 sat/vB ({min_fee_sat} sat)"
+                "PSBT miner fee ({miner_fee_sat} sat) is below minimum ({min_fee_sat} sat at {live_feerate} sat/vB for {psbt_vbytes} vB)"
+            )));
+        }
+        let max_sane_fee_sat = psbt_vbytes.saturating_mul(MAX_SWEEP_MINER_FEERATE_SAT_PER_VB);
+        if miner_fee_sat > max_sane_fee_sat {
+            return Err(MakerReject::bad_request(format!(
+                "PSBT miner fee ({miner_fee_sat} sat) exceeds maximum sane fee ({max_sane_fee_sat} sat at {MAX_SWEEP_MINER_FEERATE_SAT_PER_VB} sat/vB)"
             )));
         }
 
@@ -1808,18 +2122,32 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         };
 
         let min_allowed_depth = self.config.min_depth.max(locks.tx_depth());
-        if req.min_depth < min_allowed_depth {
+        let max_allowed_depth = min_allowed_depth.saturating_add(MAX_SWEEP_EXTRA_DEPTH_BLOCKS);
+        if req.min_depth < min_allowed_depth || req.min_depth > max_allowed_depth {
             return Err(MakerReject::bad_request(format!(
-                "requested min_depth ({}) is below minimum ({min_allowed_depth})",
+                "requested min_depth ({}) outside allowed range ({min_allowed_depth}..={max_allowed_depth})",
                 req.min_depth
             )));
         }
-        let max_allowed_expiry = locks.height.saturating_add(self.config.max_expiry_blocks);
-        if req.expiry <= locks.height || req.expiry > max_allowed_expiry {
+        // Clamp minimum sweep expiry lead to >= 2 blocks so `(start, expiry)` is never empty
+        // even if `min_sweep_expiry_blocks` is misconfigured.
+        let min_allowed_expiry = locks
+            .height
+            .saturating_add(self.config.min_sweep_expiry_blocks.max(2));
+        let hub_latest_expiry = locks.latest_expiry(req.min_depth).map_err(|e| {
+            MakerReject::bad_gateway(format!("hub advertised invalid lock terms: {e}"))
+        })?;
+        let max_allowed_expiry = locks
+            .height
+            .saturating_add(self.config.max_expiry_blocks)
+            .min(hub_latest_expiry);
+        if min_allowed_expiry > max_allowed_expiry
+            || req.expiry < min_allowed_expiry
+            || req.expiry > max_allowed_expiry
+        {
             return Err(MakerReject::bad_request(format!(
-                "requested expiry ({}) outside allowed range ({}..={max_allowed_expiry})",
-                req.expiry,
-                locks.height.saturating_add(1)
+                "requested expiry ({}) outside allowed range ({min_allowed_expiry}..={max_allowed_expiry})",
+                req.expiry
             )));
         }
 
@@ -1834,14 +2162,22 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             .ok_or_else(|| MakerReject::internal("reserved sweep round has no outpoints"))?;
 
         let min_conflict_fee = estimate_p2wpkh_tx_vbytes(1, 1);
+        let rbf_floor_fee = miner_fee_sat.saturating_add(min_conflict_fee);
         let max_affordable_conflict_fee = conflict_input_ref
             .amount_sat
             .checked_sub(DUST_LIMIT_SAT)
             .ok_or_else(|| {
-                MakerReject::internal("reserved maker UTXO cannot cover dust for conflict tx")
+                MakerReject::conflict("reserved maker UTXO cannot cover dust for conflict tx")
             })?;
-        let raw_conflict_fee = match self.config.conflict_fee_sat {
-            Some(fee) => fee,
+        let required_conflict_fee = match self.config.conflict_fee_sat {
+            Some(explicit) => {
+                if explicit < min_conflict_fee {
+                    return Err(MakerReject::conflict(format!(
+                        "configured conflict_fee_sat ({explicit} sat) is below minimum conflict fee ({min_conflict_fee} sat)"
+                    )));
+                }
+                explicit
+            }
             None => {
                 let feerate = self
                     .btc
@@ -1849,19 +2185,19 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     .await
                     .map_err(|e| {
                         MakerReject::internal(format!("failed to estimate conflict feerate: {e}"))
-                    })?;
-                feerate.saturating_mul(min_conflict_fee)
+                    })?
+                    .max(1);
+                let dynamic_2block_fee = feerate.saturating_mul(min_conflict_fee);
+                dynamic_2block_fee.max(rbf_floor_fee).max(min_conflict_fee)
             }
         };
-        let conflict_fee_sat = raw_conflict_fee
-            .max(min_conflict_fee)
-            .min(max_affordable_conflict_fee);
-        if conflict_fee_sat < min_conflict_fee {
-            return Err(MakerReject::internal(format!(
-                "reserved maker UTXO ({} sat) cannot cover minimum conflict fee ({min_conflict_fee} sat) + dust",
+        if max_affordable_conflict_fee < required_conflict_fee {
+            return Err(MakerReject::conflict(format!(
+                "reserved maker UTXO ({} sat) cannot cover required conflict fee ({required_conflict_fee} sat) + dust ({DUST_LIMIT_SAT} sat)",
                 conflict_input_ref.amount_sat
             )));
         }
+        let conflict_fee_sat = required_conflict_fee;
 
         // Pre-sign and finalize Maker's conflict tx BEFORE calling `wallet.lock_tx`.
         let conflict_refund_addr = self.btc.fresh_address().await.map_err(|e| {
@@ -1886,10 +2222,12 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         let conflict_txid = conflict_tx.compute_txid();
         let conflict_tx_hex = serialize_hex(&conflict_tx);
 
-        // Persist `OutgoingSweepRecord` in `Locking` state BEFORE calling `wallet.lock_tx`.
+        // Persist `OutgoingSweepRecord` in `Locking` state BEFORE calling `wallet.lock_tx`,
+        // and atomically switch from `SigningGuard` to `SweepLockingGuard` so cancellation
+        // during `wallet.lock_tx().await` transitions to `SweepLocking` (NEVER `Reserved`).
         let sign_deadline = now_unix_secs().saturating_add(self.config.sweep_sign_timeout_secs);
         let psbt_b64 = psbt_to_base64(&psbt);
-        {
+        let mut sweep_locking_guard = {
             let mut state = self.state.lock().expect("MakerService state lock poisoned");
             state
                 .store
@@ -1908,7 +2246,12 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 .map_err(|e| {
                     MakerReject::internal(format!("failed to persist outgoing sweep state: {e}"))
                 })?;
-        }
+            signing_guard.disarm();
+            if let Some(entry) = state.reserved_rounds.get_mut(&req.round_id) {
+                entry.status = RoundStatus::SweepLockingInFlight;
+            }
+            SweepLockingGuard::new(&self.state, req.round_id.clone())
+        };
 
         let terms = TxLockTerms {
             start: None,
@@ -1930,7 +2273,6 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 let err_msg = err.to_string();
                 match find_tx_lock_in_wallet(&self.wallet, payjoin_txid) {
                     Ok(Some(existing)) => {
-                        signing_guard.disarm();
                         let mut state =
                             self.state.lock().expect("MakerService state lock poisoned");
                         let _ = state
@@ -1942,6 +2284,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                                 lock_id: existing.id.clone(),
                             };
                         }
+                        sweep_locking_guard.disarm();
                         tracing::error!(
                             maker_id = %self.config.maker_id,
                             round_id = %req.round_id,
@@ -1950,10 +2293,37 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                             "outgoing sweep lock_tx returned error after recording lock in wallet; poll_outgoing_sweeps will recover"
                         );
                     }
-                    _ => {
-                        let state = self.state.lock().expect("MakerService state lock poisoned");
-                        let _ = state.store.mark_abandoned(&req.round_id, &err_msg);
-                        // Leave `signing_guard` armed so `Signing -> Reserved` rolls back cleanly.
+                    Ok(None) => {
+                        let mut state =
+                            self.state.lock().expect("MakerService state lock poisoned");
+                        if state.store.mark_abandoned(&req.round_id, &err_msg).is_ok() {
+                            if let Some(entry) = state.reserved_rounds.get_mut(&req.round_id) {
+                                entry.status = RoundStatus::Reserved;
+                            }
+                        } else if let Some(entry) = state.reserved_rounds.get_mut(&req.round_id) {
+                            entry.status = RoundStatus::SweepLocking;
+                        }
+                        sweep_locking_guard.disarm();
+                    }
+                    Err(wallet_err) => {
+                        // Transient wallet lookup error: do NOT mark Abandoned; keep `Locking`
+                        // in SQLite and `SweepLocking` in memory so `poll_outgoing_sweeps`
+                        // safely resolves whether a lock was created on the next tick.
+                        let combined = format!("{err_msg}; wallet lock lookup failed: {wallet_err}");
+                        let mut state =
+                            self.state.lock().expect("MakerService state lock poisoned");
+                        let _ = state.store.record_error(&req.round_id, &combined);
+                        if let Some(entry) = state.reserved_rounds.get_mut(&req.round_id) {
+                            entry.status = RoundStatus::SweepLocking;
+                        }
+                        sweep_locking_guard.disarm();
+                        tracing::error!(
+                            maker_id = %self.config.maker_id,
+                            round_id = %req.round_id,
+                            %err,
+                            %wallet_err,
+                            "outgoing sweep lock_tx failed and wallet lock lookup also failed; leaving SweepLocking for recovery"
+                        );
                     }
                 }
                 return Err(MakerReject::bad_gateway(format!(
@@ -1962,10 +2332,8 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
             }
         };
 
-        // Once `lock_tx` has succeeded, we MUST disarm the guard and record `lock_id` so the
-        // UTXO stays reserved and recovery can refund via conflict tx if anything fails later.
-        signing_guard.disarm();
-
+        // Once `lock_tx` has succeeded, record `lock_id`, transition to `SweepLocked`, and
+        // disarm `sweep_locking_guard` so the UTXO stays reserved until terminal settlement.
         {
             let mut state = self.state.lock().expect("MakerService state lock poisoned");
             let persist_res = state
@@ -1976,6 +2344,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     lock_id: lock.id.clone(),
                 };
             }
+            sweep_locking_guard.disarm();
             persist_res.map_err(|e| {
                 MakerReject::internal(format!("failed to persist outgoing sweep lock_id: {e}"))
             })?;
@@ -2051,6 +2420,7 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 }
                 RoundStatus::Reserved
                 | RoundStatus::Signing
+                | RoundStatus::SweepLockingInFlight
                 | RoundStatus::SweepLocking
                 | RoundStatus::Signed { .. } => {
                     return Err(MakerReject::conflict(format!(
@@ -2078,6 +2448,13 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     req.round_id, sweep.state
                 )));
             }
+            let now = now_unix_secs();
+            if now >= sweep.sign_deadline {
+                return Err(MakerReject::conflict(format!(
+                    "round '{}' sign_deadline ({}) has elapsed",
+                    req.round_id, sweep.sign_deadline
+                )));
+            }
 
             let entry = state
                 .reserved_rounds
@@ -2091,6 +2468,19 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
 
         let mut finalize_guard =
             SweepFinalizingGuard::new(&self.state, req.round_id.clone(), lock_id.clone());
+
+        let tip_height = self
+            .btc
+            .tip()
+            .await
+            .map_err(|e| MakerReject::internal(format!("failed to fetch chain tip: {e}")))?
+            .height;
+        if tip_height >= sweep.lock_expiry.saturating_sub(1) {
+            return Err(MakerReject::conflict(format!(
+                "round '{}' is too close to lock_expiry ({}) at chain height {tip_height}",
+                req.round_id, sweep.lock_expiry
+            )));
+        }
 
         let base_psbt = psbt_from_base64(&sweep.psbt_base64).map_err(|e| {
             MakerReject::internal(format!("stored sweep base PSBT is invalid: {e}"))
@@ -2179,10 +2569,12 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
         }
 
         // Persist `final_tx_hex` BEFORE broadcasting so crashes mid-broadcast remain recoverable.
+        // Conditional SQL ensures we abort with 409 Conflict if another task already moved this
+        // sweep to `ConflictBroadcast` or a terminal state.
         let final_tx_hex = serialize_hex(&final_tx);
         {
             let mut state = self.state.lock().expect("MakerService state lock poisoned");
-            state
+            let transitioned = state
                 .store
                 .mark_finalized(&req.round_id, &final_tx_hex)
                 .map_err(|e| {
@@ -2193,6 +2585,12 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 entry.status = RoundStatus::SweepFinalized {
                     lock_id: lock_id.clone(),
                 };
+            }
+            if !transitioned {
+                return Err(MakerReject::conflict(format!(
+                    "round '{}' is no longer in a finalizable state",
+                    req.round_id
+                )));
             }
         }
 
@@ -2214,6 +2612,27 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                 Ok(SweepFinalizeResponse {
                     round_id: req.round_id,
                     txid: txid.to_string(),
+                    tx_hex: final_tx_hex,
+                })
+            }
+            Err(err) if is_tx_already_known_error(&err) => {
+                {
+                    let state = self.state.lock().expect("MakerService state lock poisoned");
+                    state.store.mark_broadcast(&req.round_id).map_err(|e| {
+                        MakerReject::internal(format!("failed to mark sweep broadcast: {e}"))
+                    })?;
+                }
+                tracing::info!(
+                    maker_id = %self.config.maker_id,
+                    round_id = %req.round_id,
+                    txid = %sweep.payjoin_txid,
+                    lock_id = %lock_id,
+                    %err,
+                    "Change-Sweep PayJoin already in mempool or chain; treating as broadcast"
+                );
+                Ok(SweepFinalizeResponse {
+                    round_id: req.round_id,
+                    txid: sweep.payjoin_txid.to_string(),
                     tx_hex: final_tx_hex,
                 })
             }
@@ -2292,7 +2711,8 @@ impl<T: Transport + 'static, B: BitcoinBackend + 'static> MakerService<T, B> {
                     "cannot abort round after tx-lock acceptance / signing",
                 ));
             }
-            RoundStatus::SweepLocking
+            RoundStatus::SweepLockingInFlight
+            | RoundStatus::SweepLocking
             | RoundStatus::SweepLocked { .. }
             | RoundStatus::SweepFinalizing { .. }
             | RoundStatus::SweepFinalized { .. } => {
@@ -2330,6 +2750,28 @@ fn find_tx_lock_in_wallet<T: Transport>(
     let target = payjoin_txid.to_byte_array();
     let locks = wallet.locks()?;
     Ok(locks.into_iter().find(|l| l.tx && l.hash == target))
+}
+
+fn is_tx_already_known_error(err: &BtcError) -> bool {
+    match err {
+        BtcError::Rpc { code, message } => {
+            if *code == -27 {
+                return true;
+            }
+            let lower = message.to_ascii_lowercase();
+            lower.contains("already in block chain")
+                || lower.contains("already in utxo set")
+                || lower.contains("txn-already-known")
+                || lower.contains("txn-already-in-mempool")
+        }
+        other => {
+            let lower = other.to_string().to_ascii_lowercase();
+            lower.contains("already in block chain")
+                || lower.contains("already in utxo set")
+                || lower.contains("txn-already-known")
+                || lower.contains("txn-already-in-mempool")
+        }
+    }
 }
 
 fn decode_stored_tx(tx_hex: &str, label: &str) -> Result<Transaction, CoreError> {

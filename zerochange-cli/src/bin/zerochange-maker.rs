@@ -114,6 +114,11 @@ struct MakerCli {
     #[arg(long, default_value_t = 144)]
     max_expiry_blocks: u32,
 
+    /// Minimum lock expiry window in blocks above hub tip required for outgoing Change-Sweep
+    /// tx-locks (must be >= 2 and <= `--max-expiry-blocks`).
+    #[arg(long, default_value_t = 6)]
+    min_sweep_expiry_blocks: u32,
+
     /// Minimum confirmations required for Maker UTXOs selected for rounds.
     #[arg(long, default_value_t = 1)]
     min_confirmations: u32,
@@ -220,6 +225,19 @@ impl MakerCli {
         if self.sweep_sign_timeout_secs == 0 {
             bail!("--sweep-sign-timeout-secs must be at least 1");
         }
+        if self.min_sweep_expiry_blocks < 2 {
+            bail!(
+                "--min-sweep-expiry-blocks ({}) must be at least 2 (LiCash conflict observation window (start, expiry) is strict)",
+                self.min_sweep_expiry_blocks
+            );
+        }
+        if self.min_sweep_expiry_blocks > self.max_expiry_blocks {
+            bail!(
+                "--min-sweep-expiry-blocks ({}) must be <= --max-expiry-blocks ({})",
+                self.min_sweep_expiry_blocks,
+                self.max_expiry_blocks
+            );
+        }
         let relays = self.cleaned_relays();
         if self.no_http && relays.is_empty() {
             bail!("--no-http requires at least one Nostr relay via --relays or ZEROCHANGE_RELAYS");
@@ -267,6 +285,7 @@ impl MakerCli {
             fee_ppm: self.fee_ppm,
             min_depth: self.resolved_min_depth(profile),
             max_expiry_blocks: self.max_expiry_blocks,
+            min_sweep_expiry_blocks: self.min_sweep_expiry_blocks,
             min_confirmations: self.min_confirmations,
             modes: vec![
                 RoundMode::CoinJoin,
@@ -661,6 +680,7 @@ mod tests {
             1
         );
         assert_eq!(cli.max_expiry_blocks, 144);
+        assert_eq!(cli.min_sweep_expiry_blocks, 6);
         assert_eq!(cli.min_confirmations, 1);
         assert!(!cli.no_podle);
         assert!(!cli.allow_unprotected_dev);
@@ -713,6 +733,8 @@ mod tests {
             "2",
             "--max-expiry-blocks",
             "80",
+            "--min-sweep-expiry-blocks",
+            "12",
             "--min-confirmations",
             "3",
             "--no-podle",
@@ -727,6 +749,7 @@ mod tests {
         assert_eq!(cli.maker_id.as_deref(), Some("alice-maker"));
         assert_eq!(cli.proxy.as_deref(), Some("socks5h://127.0.0.1:9050"));
         assert_eq!(cli.min_depth, Some(2));
+        assert_eq!(cli.min_sweep_expiry_blocks, 12);
         assert_eq!(cli.max_ecash_spend, Some(250_000));
         assert_eq!(cli.sweep_sign_timeout_secs, 90);
         assert_eq!(cli.conflict_fee_sat, Some(1_500));
@@ -738,6 +761,7 @@ mod tests {
         let cfg = cli.build_config(ChainProfile::Core30DefaultRegtest, "alice-maker".into());
         assert!(!cfg.require_podle);
         assert_eq!(cfg.min_depth, 2);
+        assert_eq!(cfg.min_sweep_expiry_blocks, 12);
         assert_eq!(cfg.max_ecash_spend_sat, Some(250_000));
         assert_eq!(cfg.sweep_sign_timeout_secs, 90);
         assert_eq!(cfg.conflict_fee_sat, Some(1_500));
@@ -867,5 +891,64 @@ mod tests {
         .unwrap();
         let err = cli_zero_sweep_timeout.validate().unwrap_err();
         assert!(err.to_string().contains("--sweep-sign-timeout-secs"));
+    }
+
+    #[test]
+    fn validate_maker_min_sweep_expiry_blocks_bounds() {
+        for invalid in ["0", "1"] {
+            let cli = MakerCli::try_parse_from([
+                "zerochange-maker",
+                "--wallet",
+                "/tmp/maker.sqlite",
+                "--hub",
+                "https://hub.example",
+                "--rpc-url",
+                "http://127.0.0.1:18443",
+                "--min-sweep-expiry-blocks",
+                invalid,
+            ])
+            .unwrap();
+            let err = cli.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("--min-sweep-expiry-blocks"),
+                "unexpected error for {invalid}: {err}"
+            );
+        }
+
+        // Exceeding --max-expiry-blocks is rejected.
+        let cli_above_max = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--max-expiry-blocks",
+            "10",
+            "--min-sweep-expiry-blocks",
+            "11",
+        ])
+        .unwrap();
+        let err = cli_above_max.validate().unwrap_err();
+        assert!(err.to_string().contains("--min-sweep-expiry-blocks"));
+        assert!(err.to_string().contains("--max-expiry-blocks"));
+
+        // Exact lower and upper boundary values are accepted.
+        let cli_boundary = MakerCli::try_parse_from([
+            "zerochange-maker",
+            "--wallet",
+            "/tmp/maker.sqlite",
+            "--hub",
+            "https://hub.example",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--max-expiry-blocks",
+            "2",
+            "--min-sweep-expiry-blocks",
+            "2",
+        ])
+        .unwrap();
+        assert!(cli_boundary.validate().is_ok());
     }
 }

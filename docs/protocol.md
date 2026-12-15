@@ -122,7 +122,7 @@ Maker prunes expired unsigned reservations, validates parameters and PoDLE,
 selects the smallest eligible unreserved P2WPKH UTXO:
 - `coin_join` / legacy `pay_join`: $U_i \ge E$ and $(U_i - E) + F_i \le \text{headroom}$ (`maker_output_sat = E`).
 - Zero-change `pay_join` Top-Up (`target_delta_sat = Some(Δ)`): $U_i \ge \Delta + 546$ and $\Delta + F_i \le \text{headroom}$ (`maker_output_sat = U_i - Δ`).
-- `change_sweep` (`target_delta_sat = Some(Δ_T)`): $\Delta_T > F_i$ and $\Delta_T - F_i \le \text{available\_ecash\_spend}$ (`maker_output_sat = U_i + Δ_T`).
+- `change_sweep` (`target_delta_sat = Some(Δ_T)`): $U_i \ge 546 + \text{conflict\_fee\_buffer}$, $\Delta_T > F_i$, and $\Delta_T - F_i \le \text{available\_ecash\_spend}$ (`maker_output_sat = U_i + Δ_T`).
 
 Maker atomically persists the reservation (with `expires_at = now + reservation_ttl_secs`,
 optional `podle_outpoint`, and `used_podle` commitment) to SQLite, and replies with:
@@ -156,30 +156,40 @@ and returning `SignResponse { round_id, partial_psbt_base64 }`.
 1. Taker builds the strictly 2-output zero-change PayJoin PSBT `X` (without
    signing yet) and sends
    `SweepLockRequest { round_id, psbt_base64, taker_licash_address_hex, min_depth, expiry }`.
-2. Maker validates `X` (`verify_sweep_payjoin_psbt`: exact `maker_output_sat = U_M + Δ_T`,
-   2 outputs, PoDLE outpoint present when PoDLE was used, no unoffered Maker inputs,
-   all inputs currently unspent on Bitcoin with matching `witness_utxo`, and miner fee
-   $\ge 1$ sat/vB), pre-signs and finalizes Maker's conflict transaction spending $U_M$,
-   persists `OutgoingSweepState::Locking` to `MakerStore` (`outgoing_sweeps`), calls
+2. Maker validates `X` (`verify_sweep_payjoin_psbt`: `Version::TWO`, `LockTime::ZERO`,
+   BIP-125 RBF sequence, `SIGHASH_ALL` only, exact `maker_output_sat = U_M + Δ_T`,
+   strictly 2 outputs with standard non-dust recipient, PoDLE outpoint present when
+   PoDLE was used, no unoffered Maker inputs, all inputs currently unspent P2WPKH on
+   Bitcoin with matching `witness_utxo`, miner fee $\ge$ live confirmation feerate,
+   and bounded `min_depth` / `expiry` with non-empty conflict window), pre-signs and
+   finalizes Maker's RBF-capable conflict transaction spending $U_M$, persists
+   `OutgoingSweepState::Locking` to `MakerStore` (`outgoing_sweeps`), calls
    `Wallet::lock_tx` paying Taker $\Delta_T - F_M$, persists `lock_id` (`Locked`), and
    returns `SweepLockResponse { round_id, tx_handover_hex, min_depth, expiry }`.
-3. Taker calls `Wallet::accept_tx_lock` (guarded by `licash-contracts` on mainnet),
-   signs Taker's input(s) via allowlisted signing, and sends
-   `SweepFinalizeRequest { round_id, partial_psbt_base64 }`.
-4. Maker verifies Taker's signatures, signs Maker's input(s) (allowlisted), merges and
-   finalizes `X`, persists `final_tx_hex` (`Finalized`) before broadcast, broadcasts `X`
-   (`Broadcast`), and returns `SweepFinalizeResponse { round_id, txid, tx_hex }`.
-5. If Taker flakes past `sweep_sign_timeout_secs`, broadcast fails, or Maker restarts
-   mid-round, Maker's background `poll_outgoing_sweeps` / `poll_settlements` loop
-   automatically broadcasts the persisted pre-signed conflict transaction so the outgoing
-   `tx-lock` settles `Refund`.
+3. Taker verifies the handover hub URL matches the target hub, calls
+   `Wallet::accept_tx_lock` (guarded by `licash-contracts` by default on all networks;
+   `--allow-unprotected-dev` is forbidden on mainnet), persists the in-flight sweep
+   inputs in `TakerStore`, signs Taker's input(s) via allowlisted `SIGHASH_ALL` signing,
+   and sends `SweepFinalizeRequest { round_id, partial_psbt_base64 }`.
+4. Maker checks `sign_deadline` and expiry proximity, verifies Taker's signatures, signs
+   Maker's input(s) (allowlisted), merges and finalizes `X`, persists `final_tx_hex`
+   (`Finalized`) before broadcast, broadcasts `X` (`Broadcast`), and returns
+   `SweepFinalizeResponse { round_id, txid, tx_hex }`. Taker verifies all finalized
+   P2WPKH witnesses (`verify_finalized_p2wpkh_tx`) and submits `X` locally.
+5. If Taker flakes past `sweep_sign_timeout_secs`, broadcast fails, `X` remains
+   unconfirmed in the mempool near `lock_expiry`, or Maker restarts mid-round, Maker's
+   background `poll_outgoing_sweeps` / `poll_settlements` loop automatically broadcasts
+   the persisted pre-signed conflict transaction so the outgoing `tx-lock` settles
+   `Refund`.
 
 ### 4. Abort (`POST /v1/abort`)
 
 Pre-sign cancellation takes `AbortRequest { round_id, abort_token, reason }`:
 - Invalid `abort_token` returns `403 Forbidden`.
-- Calling abort after `accepted_lock_id` is recorded returns `409 Conflict`
-  (signed UTXOs are never released until the `tx-lock` settles onchain).
+- Calling abort after `accepted_lock_id` is recorded (or once an outgoing
+  `change_sweep` lock enters `SweepLocking` / `SweepLocked` / `SweepFinalizing` /
+  `SweepFinalized`) returns `409 Conflict` (UTXOs are never released until the
+  `tx-lock` settles onchain).
 - Otherwise the reservation and UTXOs are freed immediately.
 
 ### 5. Broadcast, conflict refund, and crash recovery

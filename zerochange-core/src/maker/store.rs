@@ -170,7 +170,8 @@ impl MakerStore {
                 abort_token TEXT NOT NULL,
                 expires_at INTEGER NOT NULL,
                 accepted_lock_id TEXT,
-                podle_outpoint TEXT
+                podle_outpoint TEXT,
+                exact_output_count INTEGER
             );
             CREATE TABLE IF NOT EXISTS outgoing_sweeps (
                 round_id TEXT PRIMARY KEY,
@@ -193,9 +194,18 @@ impl MakerStore {
             );",
         )?;
 
-        // Safe idempotent migration for databases created before `podle_outpoint` was added.
+        // Safe idempotent migrations for databases created before `podle_outpoint` /
+        // `exact_output_count` were added.
         if let Err(err) = db.execute("ALTER TABLE reserved_rounds ADD COLUMN podle_outpoint TEXT", [])
         {
+            if !err.to_string().contains("duplicate column name") {
+                return Err(err.into());
+            }
+        }
+        if let Err(err) = db.execute(
+            "ALTER TABLE reserved_rounds ADD COLUMN exact_output_count INTEGER",
+            [],
+        ) {
             if !err.to_string().contains("duplicate column name") {
                 return Err(err.into());
             }
@@ -241,7 +251,7 @@ impl MakerStore {
             let mut stmt = self.db.prepare(
                 "SELECT round_id, mode, equal_sat, inputs_json, equal_address,
                         licash_address_hex, excess_sat, fee_sat, abort_token,
-                        expires_at, accepted_lock_id, podle_outpoint
+                        expires_at, accepted_lock_id, podle_outpoint, exact_output_count
                  FROM reserved_rounds",
             )?;
             let rows = stmt.query_map([], |row| {
@@ -258,6 +268,7 @@ impl MakerStore {
                     row.get::<_, i64>(9)?,
                     row.get::<_, Option<String>>(10)?,
                     row.get::<_, Option<String>>(11)?,
+                    row.get::<_, Option<i64>>(12)?,
                 ))
             })?;
 
@@ -275,6 +286,7 @@ impl MakerStore {
                     expires_at_i64,
                     accepted_lock_id,
                     podle_outpoint_str,
+                    exact_output_count_i64,
                 ) = row?;
 
                 if let Some(ref lock_id) = accepted_lock_id {
@@ -354,6 +366,14 @@ impl MakerStore {
                     })?),
                     None => None,
                 };
+                let exact_output_count = match exact_output_count_i64 {
+                    Some(v) => Some(usize::try_from(v).map_err(|_| {
+                        CoreError::Validation(format!(
+                            "invalid exact_output_count in state DB for '{round_id}'"
+                        ))
+                    })?),
+                    None => None,
+                };
 
                 for &op in &outpoints {
                     reserved_outpoints.insert(op);
@@ -372,6 +392,7 @@ impl MakerStore {
                         abort_token,
                         expires_at,
                         podle_outpoint,
+                        exact_output_count,
                         status,
                     },
                 );
@@ -412,6 +433,7 @@ impl MakerStore {
         expires_at: u64,
         podle_commitment: Option<[u8; 32]>,
         podle_outpoint: Option<OutPoint>,
+        exact_output_count: Option<usize>,
         now: u64,
     ) -> Result<(), rusqlite::Error> {
         let tx = self.db.transaction()?;
@@ -422,12 +444,13 @@ impl MakerStore {
             )?;
         }
         let podle_op_str = podle_outpoint.map(|op| op.to_string());
+        let exact_output_count_i64 = exact_output_count.and_then(|n| i64::try_from(n).ok());
         tx.execute(
             "INSERT INTO reserved_rounds (
                 round_id, mode, equal_sat, inputs_json, equal_address,
                 licash_address_hex, excess_sat, fee_sat, abort_token,
-                expires_at, accepted_lock_id, podle_outpoint
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11)",
+                expires_at, accepted_lock_id, podle_outpoint, exact_output_count
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?12)",
             params![
                 round_id,
                 round_mode_to_str(mode),
@@ -440,6 +463,7 @@ impl MakerStore {
                 abort_token,
                 i64::try_from(expires_at).unwrap_or(i64::MAX),
                 podle_op_str,
+                exact_output_count_i64,
             ],
         )?;
         tx.commit()
@@ -463,15 +487,20 @@ impl MakerStore {
         Ok(())
     }
 
-    /// Deletes expired unsigned reservations by exact `round_id` list (leaving any in-flight
-    /// `Signing` or active `outgoing_sweeps` rounds untouched).
-    pub(crate) fn delete_rounds(&mut self, round_ids: &[String]) -> Result<(), rusqlite::Error> {
+    /// Deletes expired unsigned reservations by exact `round_id` list (leaving any signed
+    /// rounds or active `outgoing_sweeps` rounds untouched), returning the exact list of
+    /// `round_id`s that were actually deleted.
+    pub(crate) fn delete_rounds(
+        &mut self,
+        round_ids: &[String],
+    ) -> Result<Vec<String>, rusqlite::Error> {
         if round_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let tx = self.db.transaction()?;
+        let mut deleted = Vec::new();
         for id in round_ids {
-            tx.execute(
+            let rows = tx.execute(
                 "DELETE FROM reserved_rounds
                  WHERE round_id = ?1
                    AND accepted_lock_id IS NULL
@@ -481,8 +510,12 @@ impl MakerStore {
                    )",
                 params![id],
             )?;
+            if rows > 0 {
+                deleted.push(id.clone());
+            }
         }
-        tx.commit()
+        tx.commit()?;
+        Ok(deleted)
     }
 
     /// Persists a new outgoing Change-Sweep in [`OutgoingSweepState::Locking`] with its
@@ -562,25 +595,23 @@ impl MakerStore {
         Ok(())
     }
 
-    /// Persists the finalized PayJoin transaction hex and marks the sweep [`OutgoingSweepState::Finalized`].
+    /// Persists the finalized PayJoin transaction hex and marks the sweep
+    /// [`OutgoingSweepState::Finalized`] iff its current state is still `locked` or `locking`.
+    /// Returns `Ok(true)` when transitioned, or `Ok(false)` if another task already moved it
+    /// to a conflicting or terminal state.
     pub(crate) fn mark_finalized(
         &self,
         round_id: &str,
         final_tx_hex: &str,
-    ) -> Result<(), CoreError> {
+    ) -> Result<bool, rusqlite::Error> {
         let now = now_unix_i64();
-        self.db.execute(
+        let changed = self.db.execute(
             "UPDATE outgoing_sweeps
-             SET final_tx_hex = ?1, state = ?2, updated_at = ?3
-             WHERE round_id = ?4",
-            params![
-                final_tx_hex,
-                OutgoingSweepState::Finalized.as_str(),
-                now,
-                round_id
-            ],
+             SET state = 'finalized', final_tx_hex = ?1, updated_at = ?2, last_error = NULL
+             WHERE round_id = ?3 AND state IN ('locked', 'locking')",
+            params![final_tx_hex, now, round_id],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// Marks the outgoing sweep [`OutgoingSweepState::Broadcast`] after PayJoin broadcast succeeds.
@@ -873,6 +904,7 @@ mod tests {
                     999_999,
                     None,
                     Some(podle_op),
+                    Some(2),
                     100,
                 )
                 .expect("insert_reservation");
@@ -907,6 +939,7 @@ mod tests {
             let r = loaded.reserved_rounds.get("sweep-1").expect("sweep-1 present");
             assert_eq!(r.mode, RoundMode::ChangeSweep);
             assert_eq!(r.podle_outpoint, Some(podle_op));
+            assert_eq!(r.exact_output_count, Some(2));
             assert_eq!(
                 r.status,
                 RoundStatus::SweepLocked {
@@ -919,11 +952,13 @@ mod tests {
             assert_eq!(active[0].state, OutgoingSweepState::Locked);
             assert_eq!(active[0].lock_id.as_deref(), Some("lock-sweep-1"));
 
-            store.mark_finalized("sweep-1", "cafebabe").unwrap();
+            assert!(store.mark_finalized("sweep-1", "cafebabe").unwrap());
             assert_eq!(
                 store.get_sweep("sweep-1").unwrap().unwrap().state,
                 OutgoingSweepState::Finalized
             );
+            // Second conditional mark_finalized on an already-finalized sweep returns false.
+            assert!(!store.mark_finalized("sweep-1", "deadbeef").unwrap());
             store.mark_broadcast("sweep-1").unwrap();
             assert_eq!(
                 store.get_sweep("sweep-1").unwrap().unwrap().state,
@@ -977,5 +1012,94 @@ mod tests {
 
         let _store2 = MakerStore::open(Some(&db_path)).expect("second open idempotent");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_rounds_skips_active_sweeps_and_mark_finalized_rejects_conflict_broadcast() {
+        let mut store = MakerStore::open(None).expect("in-memory store");
+        let owner = OwnerKeys::from_seed(&[7u8; 32]).expect("owner keys");
+        let licash_hex = hex::encode(owner.address().to_bytes());
+        let op1 = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+        let op2 = OutPoint::new(Txid::from_byte_array([0x32; 32]), 0);
+
+        let inputs1 = serde_json::to_string(&vec![UtxoRef {
+            txid: op1.txid.to_string(),
+            vout: 0,
+            amount_sat: 200_000,
+            script_pubkey_hex: "0014751e76e8199196d454941c45d1b3a323f1433bd6".into(),
+        }])
+        .unwrap();
+        let inputs2 = serde_json::to_string(&vec![UtxoRef {
+            txid: op2.txid.to_string(),
+            vout: 0,
+            amount_sat: 200_000,
+            script_pubkey_hex: "0014751e76e8199196d454941c45d1b3a323f1433bd6".into(),
+        }])
+        .unwrap();
+
+        store
+            .insert_reservation(
+                "r-prunable",
+                RoundMode::ChangeSweep,
+                210_000,
+                &inputs1,
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                &licash_hex,
+                10_000,
+                500,
+                "tok-a",
+                100,
+                None,
+                None,
+                Some(2),
+                50,
+            )
+            .unwrap();
+        store
+            .insert_reservation(
+                "r-active-sweep",
+                RoundMode::ChangeSweep,
+                210_000,
+                &inputs2,
+                "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+                &licash_hex,
+                10_000,
+                500,
+                "tok-b",
+                100,
+                None,
+                None,
+                Some(2),
+                50,
+            )
+            .unwrap();
+        store
+            .insert_locking(&NewOutgoingSweep {
+                round_id: "r-active-sweep",
+                payjoin_txid: Txid::from_byte_array([0x91; 32]),
+                conflict_txid: Txid::from_byte_array([0x92; 32]),
+                conflict_input: op2,
+                conflict_tx_hex: "deadbeef",
+                psbt_base64: "cHNidP8=",
+                payout_sat: 9_500,
+                lock_expiry: 180,
+                min_depth: 1,
+                sign_deadline: 160,
+            })
+            .unwrap();
+
+        let deleted = store
+            .delete_rounds(&["r-prunable".to_string(), "r-active-sweep".to_string()])
+            .unwrap();
+        assert_eq!(deleted, vec!["r-prunable".to_string()]);
+
+        // Transitioning to conflict_broadcast prevents a racing mark_finalized from succeeding.
+        store
+            .mark_conflict_broadcast("r-active-sweep", Some("deadline"))
+            .unwrap();
+        assert!(!store.mark_finalized("r-active-sweep", "cafebabe").unwrap());
+        let row = store.get_sweep("r-active-sweep").unwrap().unwrap();
+        assert_eq!(row.state, OutgoingSweepState::ConflictBroadcast);
+        assert_eq!(row.final_tx_hex, None);
     }
 }

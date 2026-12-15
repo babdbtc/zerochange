@@ -7,9 +7,15 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode::serialize as consensus_serialize;
+use bitcoin::ecdsa::Signature as EcdsaSignature;
 use bitcoin::hashes::Hash;
+use bitcoin::psbt::PsbtSighashType;
+use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::transaction::Version;
-use bitcoin::{Address, Amount, OutPoint, Psbt, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+use bitcoin::{
+    Address, Amount, CompressedPublicKey, OutPoint, Psbt, Script, ScriptBuf, Sequence, Transaction,
+    TxIn, TxOut, Txid, Witness,
+};
 use licash::address::Address as LicashAddress;
 use licash::chain::Transaction as LicashTransaction;
 use licash::Msat;
@@ -139,6 +145,11 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
             return Err(ProtoError::DuplicateInput(outpoint));
         }
         let txout = utxo.to_txout()?;
+        if !txout.script_pubkey.is_p2wpkh() {
+            return Err(ProtoError::InvalidRound(format!(
+                "taker input {outpoint} scriptPubKey must be P2WPKH"
+            )));
+        }
         sum_taker_in = sum_taker_in
             .checked_add(utxo.amount_sat)
             .ok_or(ProtoError::ArithmeticOverflow("taker input sum"))?;
@@ -170,6 +181,12 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
                 return Err(ProtoError::DuplicateInput(outpoint));
             }
             let txout = utxo.to_txout()?;
+            if !txout.script_pubkey.is_p2wpkh() {
+                return Err(ProtoError::InvalidRound(format!(
+                    "maker '{}' input {outpoint} scriptPubKey must be P2WPKH",
+                    maker.maker_id
+                )));
+            }
             sum_maker_in = sum_maker_in
                 .checked_add(utxo.amount_sat)
                 .ok_or(ProtoError::ArithmeticOverflow("maker input sum"))?;
@@ -219,16 +236,33 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
             .ok_or(ProtoError::ArithmeticOverflow("total maker excess"))?;
 
         // Maker receives ONLY its equal output on-chain (ZERO maker change outputs).
+        let maker_spk = maker.equal_address.script_pubkey();
+        let equal_amount = Amount::from_sat(equal_sat);
+        if equal_amount < maker_spk.minimal_non_dust() {
+            return Err(ProtoError::InvalidRound(format!(
+                "maker '{}' equal output ({equal_sat} sat) is below script dust threshold ({} sat)",
+                maker.maker_id,
+                maker_spk.minimal_non_dust().to_sat()
+            )));
+        }
         outputs.push(TxOut {
-            value: Amount::from_sat(equal_sat),
-            script_pubkey: maker.equal_address.script_pubkey(),
+            value: equal_amount,
+            script_pubkey: maker_spk,
         });
     }
 
     // Taker equal output (CoinJoin) or arbitrary-amount recipient output (PayJoin).
+    let taker_spk = taker.equal_address.script_pubkey();
+    let taker_amount = Amount::from_sat(taker_output_sat);
+    if taker_amount < taker_spk.minimal_non_dust() {
+        return Err(ProtoError::InvalidRound(format!(
+            "recipient output ({taker_output_sat} sat) is below script dust threshold ({} sat)",
+            taker_spk.minimal_non_dust().to_sat()
+        )));
+    }
     outputs.push(TxOut {
-        value: Amount::from_sat(taker_output_sat),
-        script_pubkey: taker.equal_address.script_pubkey(),
+        value: taker_amount,
+        script_pubkey: taker_spk,
     });
 
     // Taker residual change: C_T = (U_T + sum(Delta_i)) - P - M (where P == E in CoinJoin)
@@ -247,10 +281,12 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
     }
 
     let raw_taker_change = available_for_taker - required_for_taker;
-    let (taker_change_sat, effective_miner_fee_sat) = if raw_taker_change >= DUST_LIMIT_SAT {
+    let change_spk = taker.change_address.script_pubkey();
+    let min_change_sat = DUST_LIMIT_SAT.max(change_spk.minimal_non_dust().to_sat());
+    let (taker_change_sat, effective_miner_fee_sat) = if raw_taker_change >= min_change_sat {
         outputs.push(TxOut {
             value: Amount::from_sat(raw_taker_change),
-            script_pubkey: taker.change_address.script_pubkey(),
+            script_pubkey: change_spk,
         });
         (Some(raw_taker_change), miner_fee_sat)
     } else {
@@ -302,24 +338,239 @@ pub fn build_changeless_coinjoin_with_rng<R: Rng + ?Sized>(
     })
 }
 
-/// Verifies an unsigned CoinJoin (or PayJoin) PSBT from a Maker's perspective before signing.
+fn validate_unsigned_psbt_invariants(psbt: &Psbt) -> Result<(), ProtoError> {
+    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "PSBT input metadata count does not match unsigned_tx input count".into(),
+        ));
+    }
+    if psbt.unsigned_tx.version != Version::TWO {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "unsigned transaction version must be 2, got {}",
+            psbt.unsigned_tx.version
+        )));
+    }
+    if psbt.unsigned_tx.lock_time != LockTime::ZERO {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "unsigned transaction lock_time must be 0, got {}",
+            psbt.unsigned_tx.lock_time
+        )));
+    }
+
+    for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+        if txin.sequence.is_relative_lock_time() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {idx} sets BIP-68 relative locktime sequence ({:?})",
+                txin.sequence
+            )));
+        }
+        if !txin.script_sig.is_empty() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {idx} has non-empty script_sig in unsigned transaction"
+            )));
+        }
+    }
+
+    let required_sighash = PsbtSighashType::from(EcdsaSighashType::All);
+    for (idx, psbt_in) in psbt.inputs.iter().enumerate() {
+        if psbt_in
+            .sighash_type
+            .is_some_and(|ty| ty != required_sighash)
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {idx} specifies non-SIGHASH_ALL sighash_type ({:?})",
+                psbt_in.sighash_type
+            )));
+        }
+        match &psbt_in.witness_utxo {
+            Some(utxo) if utxo.script_pubkey.is_p2wpkh() => {}
+            Some(_) => {
+                return Err(ProtoError::InvalidPsbt(format!(
+                    "input {idx} witness_utxo scriptPubKey must be P2WPKH"
+                )));
+            }
+            None => {
+                return Err(ProtoError::InvalidPsbt(format!(
+                    "input {idx} missing witness_utxo"
+                )));
+            }
+        }
+        if !psbt_in.partial_sigs.is_empty() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain partial_sigs"
+            )));
+        }
+        if psbt_in.final_script_witness.is_some() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain final_script_witness"
+            )));
+        }
+        if psbt_in.final_script_sig.is_some() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain final_script_sig"
+            )));
+        }
+        if psbt_in.non_witness_utxo.is_some() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain non_witness_utxo"
+            )));
+        }
+        if psbt_in.redeem_script.is_some() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain redeem_script"
+            )));
+        }
+        if psbt_in.witness_script.is_some() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "unsigned PSBT input {idx} must not contain witness_script"
+            )));
+        }
+    }
+
+    for (idx, out) in psbt.unsigned_tx.output.iter().enumerate() {
+        if out.value < out.script_pubkey.minimal_non_dust() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "output {idx} ({} sat) is below script dust threshold ({} sat)",
+                out.value.to_sat(),
+                out.script_pubkey.minimal_non_dust().to_sat()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_p2wpkh_witness(
+    input_idx: usize,
+    witness: &Witness,
+    witness_utxo: Option<&TxOut>,
+) -> Result<(), ProtoError> {
+    let utxo = witness_utxo.ok_or_else(|| {
+        ProtoError::InvalidPsbt(format!("input {input_idx} missing witness_utxo"))
+    })?;
+    if !utxo.script_pubkey.is_p2wpkh() {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} witness_utxo scriptPubKey is not P2WPKH"
+        )));
+    }
+    if witness.len() != 2 {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} P2WPKH witness must have exactly 2 items, got {}",
+            witness.len()
+        )));
+    }
+
+    let sig_bytes = witness.nth(0).expect("checked witness len == 2");
+    let pk_bytes = witness.nth(1).expect("checked witness len == 2");
+
+    if sig_bytes.last().copied() != Some(EcdsaSighashType::All.to_u32() as u8) {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} witness signature must use SIGHASH_ALL (0x01)"
+        )));
+    }
+    let parsed_sig = EcdsaSignature::from_slice(sig_bytes).map_err(|err| {
+        ProtoError::InvalidPsbt(format!(
+            "input {input_idx} has invalid ECDSA witness signature: {err}"
+        ))
+    })?;
+    if parsed_sig.sighash_type != EcdsaSighashType::All {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} witness signature uses non-SIGHASH_ALL ({:?})",
+            parsed_sig.sighash_type
+        )));
+    }
+
+    if pk_bytes.len() != 33 {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} witness pubkey must be 33-byte compressed pubkey, got {} bytes",
+            pk_bytes.len()
+        )));
+    }
+    let compressed_pk = CompressedPublicKey::from_slice(pk_bytes).map_err(|err| {
+        ProtoError::InvalidPsbt(format!(
+            "input {input_idx} has invalid compressed witness pubkey: {err}"
+        ))
+    })?;
+    let expected_spk = ScriptBuf::new_p2wpkh(&compressed_pk.wpubkey_hash());
+    if utxo.script_pubkey != expected_spk {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "input {input_idx} witness pubkey does not match P2WPKH witness_utxo scriptPubKey"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Verifies that a finalized P2WPKH [`Transaction`] matches `expected_psbt`'s unsigned txid
+/// and carries valid 2-item `SIGHASH_ALL` P2WPKH witnesses with empty `script_sig`s on every input.
+pub fn verify_finalized_p2wpkh_tx(
+    tx: &Transaction,
+    expected_psbt: &Psbt,
+) -> Result<(), ProtoError> {
+    if expected_psbt.inputs.len() != expected_psbt.unsigned_tx.input.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "expected PSBT input metadata count does not match unsigned_tx input count".into(),
+        ));
+    }
+    if tx.compute_txid() != expected_psbt.unsigned_tx.compute_txid() {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "finalized transaction txid {} does not match expected PSBT txid {}",
+            tx.compute_txid(),
+            expected_psbt.unsigned_tx.compute_txid()
+        )));
+    }
+    if tx.input.len() != expected_psbt.inputs.len() {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "finalized transaction input count ({}) does not match expected PSBT input count ({})",
+            tx.input.len(),
+            expected_psbt.inputs.len()
+        )));
+    }
+
+    for (idx, (txin, psbt_in)) in tx.input.iter().zip(expected_psbt.inputs.iter()).enumerate() {
+        if !txin.script_sig.is_empty() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "finalized transaction input {idx} has non-empty script_sig"
+            )));
+        }
+        if txin.witness.is_empty() {
+            return Err(ProtoError::MissingSignature { input_index: idx });
+        }
+        validate_p2wpkh_witness(idx, &txin.witness, psbt_in.witness_utxo.as_ref())?;
+    }
+
+    Ok(())
+}
+
+/// Verifies an unsigned CoinJoin (or PayJoin) PSBT from a Maker's perspective before signing,
+/// enforcing structural/standardness invariants and optional round policy constraints.
 ///
 /// Checks that:
-/// 1. Every expected Maker input is present in `unsigned_tx` (with no duplicate outpoints),
-///    and its PSBT `witness_utxo` matches the expected UTXO amount and `scriptPubKey`.
-/// 2. The Maker's `expected_equal_address` receives an output of exact value `equal_sat`.
-/// 3. The transaction contains at least 2 outputs of value `equal_sat` in [`RoundMode::CoinJoin`]
-///    (or at least 1 in [`RoundMode::PayJoin`]).
-/// 4. The canonical witness-stripped bytes parse cleanly via `licash::chain::Transaction::parse`
+/// 1. Unsigned PSBT invariants hold (v2, locktime 0, no BIP-68 relative locktimes, empty
+///    `script_sig`, `SIGHASH_ALL`-only sighash types, clean unsigned PSBT input metadata,
+///    P2WPKH `witness_utxo` on every input, and non-dust outputs).
+/// 2. Every expected Maker input is present (with no duplicate outpoints) with exact `witness_utxo`,
+///    and at least one non-Maker (Taker) input is present.
+/// 3. If `required_taker_outpoint` is `Some(op)`, `op` is present and is not a Maker input.
+/// 4. If `exact_output_count` is `Some(n)`, `psbt.unsigned_tx.output.len() == n`.
+/// 5. The Maker's `expected_maker_equal_address` receives an output of exact value `equal_sat`,
+///    and the transaction contains at least `expected_min_equal_outputs` (floored at 2 for
+///    [`RoundMode::CoinJoin`] and 1 for [`RoundMode::PayJoin`]/[`RoundMode::ChangeSweep`])
+///    equal outputs and at least 2 outputs total.
+/// 6. Canonical witness-stripped bytes parse cleanly via `licash::chain::Transaction::parse`
 ///    with a matching `txid`.
 ///
 /// Returns `(txid, canonical_stripped_tx_bytes)` on success.
-pub fn verify_maker_psbt(
+#[allow(clippy::too_many_arguments)]
+pub fn verify_maker_psbt_with_policy(
     psbt: &Psbt,
     mode: RoundMode,
     equal_sat: u64,
     expected_maker_inputs: &[UtxoRef],
-    expected_equal_address: &Address,
+    expected_maker_equal_address: &Address,
+    expected_min_equal_outputs: usize,
+    required_taker_outpoint: Option<OutPoint>,
+    exact_output_count: Option<usize>,
 ) -> Result<(Txid, Vec<u8>), ProtoError> {
     if equal_sat < DUST_LIMIT_SAT {
         return Err(ProtoError::InvalidRound(format!(
@@ -331,11 +582,8 @@ pub fn verify_maker_psbt(
             "expected_maker_inputs must not be empty".into(),
         ));
     }
-    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
-        return Err(ProtoError::InvalidPsbt(
-            "PSBT input metadata count does not match unsigned_tx input count".into(),
-        ));
-    }
+
+    validate_unsigned_psbt_invariants(psbt)?;
 
     // Index all transaction inputs and reject duplicates.
     let mut tx_input_index: HashMap<OutPoint, usize> =
@@ -347,8 +595,13 @@ pub fn verify_maker_psbt(
     }
 
     // Ensure every expected Maker input is present and its witness_utxo matches.
+    let mut maker_outpoints: HashSet<OutPoint> =
+        HashSet::with_capacity(expected_maker_inputs.len());
     for utxo in expected_maker_inputs {
         let outpoint = utxo.to_outpoint()?;
+        if !maker_outpoints.insert(outpoint) {
+            return Err(ProtoError::DuplicateInput(outpoint));
+        }
         let expected_txout = utxo.to_txout()?;
         let Some(&idx) = tx_input_index.get(&outpoint) else {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -368,9 +621,37 @@ pub fn verify_maker_psbt(
         }
     }
 
+    if psbt.unsigned_tx.input.len() <= expected_maker_inputs.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "transaction must include at least one non-maker (taker) input".into(),
+        ));
+    }
+
+    if let Some(required_op) = required_taker_outpoint {
+        if !tx_input_index.contains_key(&required_op) {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "missing required PoDLE taker outpoint {required_op}"
+            )));
+        }
+        if maker_outpoints.contains(&required_op) {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "required PoDLE taker outpoint {required_op} cannot be a maker input"
+            )));
+        }
+    }
+
+    if let Some(exact_count) = exact_output_count {
+        if psbt.unsigned_tx.output.len() != exact_count {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "transaction must have exactly {exact_count} outputs for {mode:?}, found {}",
+                psbt.unsigned_tx.output.len()
+            )));
+        }
+    }
+
     // Verify Maker's equal output and minimum anonymity set.
     let equal_amount = Amount::from_sat(equal_sat);
-    let expected_script = expected_equal_address.script_pubkey();
+    let expected_script = expected_maker_equal_address.script_pubkey();
 
     let mut maker_equal_found = false;
     let mut total_equal_outputs: usize = 0;
@@ -387,14 +668,15 @@ pub fn verify_maker_psbt(
     if !maker_equal_found {
         return Err(ProtoError::InvalidPsbt(format!(
             "maker equal address {} does not receive expected {} sat output",
-            expected_equal_address, equal_sat
+            expected_maker_equal_address, equal_sat
         )));
     }
 
-    let min_equal_outputs = match mode {
+    let mode_min_equal = match mode {
         RoundMode::CoinJoin => 2,
         RoundMode::PayJoin | RoundMode::ChangeSweep => 1,
     };
+    let min_equal_outputs = expected_min_equal_outputs.max(mode_min_equal);
     if total_equal_outputs < min_equal_outputs {
         return Err(ProtoError::InvalidPsbt(format!(
             "insufficient equal outputs for {mode:?}: found {total_equal_outputs}, required at least {min_equal_outputs}"
@@ -421,15 +703,98 @@ pub fn verify_maker_psbt(
     Ok((txid, stripped_bytes))
 }
 
-/// Estimates the virtual size in vbytes of a SegWit v0 P2WPKH transaction.
+/// Verifies an unsigned CoinJoin (or PayJoin) PSBT from a Maker's perspective before signing.
 ///
-/// Uses the exact weight formula `(42 + 272 * num_inputs + 124 * num_outputs).div_ceil(4)`
-/// with saturating arithmetic.
+/// Delegates to [`verify_maker_psbt_with_policy`] with mode-default minimum equal outputs
+/// (`2` for [`RoundMode::CoinJoin`], `1` for [`RoundMode::PayJoin`]/[`RoundMode::ChangeSweep`]),
+/// `required_taker_outpoint = None`, and `exact_output_count = None`.
+///
+/// Returns `(txid, canonical_stripped_tx_bytes)` on success.
+pub fn verify_maker_psbt(
+    psbt: &Psbt,
+    mode: RoundMode,
+    equal_sat: u64,
+    expected_maker_inputs: &[UtxoRef],
+    expected_equal_address: &Address,
+) -> Result<(Txid, Vec<u8>), ProtoError> {
+    let min_equal_outputs = match mode {
+        RoundMode::CoinJoin => 2,
+        RoundMode::PayJoin | RoundMode::ChangeSweep => 1,
+    };
+    verify_maker_psbt_with_policy(
+        psbt,
+        mode,
+        equal_sat,
+        expected_maker_inputs,
+        expected_equal_address,
+        min_equal_outputs,
+        None,
+        None,
+    )
+}
+
+fn compact_size_len(n: usize) -> u64 {
+    match n as u64 {
+        0..=252 => 1,
+        253..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
+}
+
+/// Estimates the virtual size in vbytes of a SegWit v0 P2WPKH transaction whose outputs are
+/// all P2WPKH (31 bytes / 124 WU each), using exact CompactSize varint lengths.
 pub fn estimate_p2wpkh_tx_vbytes(num_inputs: usize, num_outputs: usize) -> u64 {
-    42u64
+    let header_wu = 4u64
+        .saturating_mul(
+            4u64.saturating_add(compact_size_len(num_inputs))
+                .saturating_add(compact_size_len(num_outputs))
+                .saturating_add(4),
+        )
+        .saturating_add(2);
+    header_wu
         .saturating_add(272u64.saturating_mul(num_inputs as u64))
         .saturating_add(124u64.saturating_mul(num_outputs as u64))
         .div_ceil(4)
+}
+
+/// Estimates the virtual size in vbytes of a SegWit v0 transaction with `num_inputs` P2WPKH
+/// inputs and exact output scriptPubKey sizes, using exact CompactSize varint lengths.
+pub fn estimate_p2wpkh_tx_vbytes_for_outputs(
+    num_inputs: usize,
+    output_scripts: &[&Script],
+) -> u64 {
+    let header_wu = 4u64
+        .saturating_mul(
+            4u64.saturating_add(compact_size_len(num_inputs))
+                .saturating_add(compact_size_len(output_scripts.len()))
+                .saturating_add(4),
+        )
+        .saturating_add(2);
+    let inputs_wu = 272u64.saturating_mul(num_inputs as u64);
+    let outputs_wu = output_scripts.iter().fold(0u64, |acc, spk| {
+        let spk_len = spk.len();
+        let out_bytes = 8u64
+            .saturating_add(compact_size_len(spk_len))
+            .saturating_add(spk_len as u64);
+        acc.saturating_add(4u64.saturating_mul(out_bytes))
+    });
+    header_wu
+        .saturating_add(inputs_wu)
+        .saturating_add(outputs_wu)
+        .div_ceil(4)
+}
+
+/// Estimates the virtual size in vbytes of a SegWit v0 P2WPKH-input [`Psbt`] using the exact
+/// scriptPubKey lengths of its outputs.
+pub fn estimate_p2wpkh_psbt_vbytes(psbt: &Psbt) -> u64 {
+    let output_scripts: Vec<&Script> = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .map(|out| out.script_pubkey.as_script())
+        .collect();
+    estimate_p2wpkh_tx_vbytes_for_outputs(psbt.unsigned_tx.input.len(), &output_scripts)
 }
 
 /// Direction of off-chain value settlement in a Bidirectional Zero-Change PayJoin.
@@ -539,6 +904,11 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
             return Err(ProtoError::DuplicateInput(outpoint));
         }
         let txout = utxo.to_txout()?;
+        if !txout.script_pubkey.is_p2wpkh() {
+            return Err(ProtoError::InvalidRound(format!(
+                "taker input {outpoint} scriptPubKey must be P2WPKH"
+            )));
+        }
         sum_taker_in = sum_taker_in
             .checked_add(utxo.amount_sat)
             .ok_or(ProtoError::ArithmeticOverflow("taker input sum"))?;
@@ -560,6 +930,11 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
             return Err(ProtoError::DuplicateInput(outpoint));
         }
         let txout = utxo.to_txout()?;
+        if !txout.script_pubkey.is_p2wpkh() {
+            return Err(ProtoError::InvalidRound(format!(
+                "maker input {outpoint} scriptPubKey must be P2WPKH"
+            )));
+        }
         sum_maker_in = sum_maker_in
             .checked_add(utxo.amount_sat)
             .ok_or(ProtoError::ArithmeticOverflow("maker input sum"))?;
@@ -630,14 +1005,30 @@ pub fn build_zero_change_payjoin_with_rng<R: Rng + ?Sized>(
         .ok_or(ProtoError::ArithmeticOverflow("payjoin payout msat"))?;
 
     // Strictly two outputs: recipient payment + Maker output (zero change for both parties).
+    let recipient_spk = recipient_address.script_pubkey();
+    let payment_amount = Amount::from_sat(payment_sat);
+    if payment_amount < recipient_spk.minimal_non_dust() {
+        return Err(ProtoError::InvalidRound(format!(
+            "recipient output ({payment_sat} sat) is below script dust threshold ({} sat)",
+            recipient_spk.minimal_non_dust().to_sat()
+        )));
+    }
+    let maker_spk = maker_output_address.script_pubkey();
+    let maker_amount = Amount::from_sat(maker_output_sat);
+    if maker_amount < maker_spk.minimal_non_dust() {
+        return Err(ProtoError::InvalidRound(format!(
+            "maker output ({maker_output_sat} sat) is below script dust threshold ({} sat)",
+            maker_spk.minimal_non_dust().to_sat()
+        )));
+    }
     let mut outputs = vec![
         TxOut {
-            value: Amount::from_sat(payment_sat),
-            script_pubkey: recipient_address.script_pubkey(),
+            value: payment_amount,
+            script_pubkey: recipient_spk,
         },
         TxOut {
-            value: Amount::from_sat(maker_output_sat),
-            script_pubkey: maker_output_address.script_pubkey(),
+            value: maker_amount,
+            script_pubkey: maker_spk,
         },
     ];
 
@@ -717,10 +1108,17 @@ pub fn verify_sweep_payjoin_psbt(
             "expected_maker_inputs must not be empty".into(),
         ));
     }
-    if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
-        return Err(ProtoError::InvalidPsbt(
-            "PSBT input metadata count does not match unsigned_tx input count".into(),
-        ));
+
+    validate_unsigned_psbt_invariants(psbt)?;
+
+    for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+        if txin.sequence != Sequence::ENABLE_RBF_NO_LOCKTIME {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "sweep payjoin input {idx} must signal BIP-125 RBF (sequence {:?}), got {:?}",
+                Sequence::ENABLE_RBF_NO_LOCKTIME,
+                txin.sequence
+            )));
+        }
     }
 
     let mut tx_input_index: HashMap<OutPoint, usize> =
@@ -735,6 +1133,9 @@ pub fn verify_sweep_payjoin_psbt(
         HashSet::with_capacity(expected_maker_inputs.len());
     for utxo in expected_maker_inputs {
         let outpoint = utxo.to_outpoint()?;
+        if !maker_outpoints.insert(outpoint) {
+            return Err(ProtoError::DuplicateInput(outpoint));
+        }
         let expected_txout = utxo.to_txout()?;
         let Some(&idx) = tx_input_index.get(&outpoint) else {
             return Err(ProtoError::InvalidPsbt(format!(
@@ -752,7 +1153,6 @@ pub fn verify_sweep_payjoin_psbt(
                 "witness_utxo mismatch for maker input {outpoint}"
             )));
         }
-        maker_outpoints.insert(outpoint);
     }
 
     let has_taker_input = psbt
@@ -801,6 +1201,17 @@ pub fn verify_sweep_payjoin_psbt(
         })?;
 
     let other_out = &psbt.unsigned_tx.output[1 - maker_out_idx];
+    let other_spk = &other_out.script_pubkey;
+    if !(other_spk.is_p2wpkh()
+        || other_spk.is_p2tr()
+        || other_spk.is_p2wsh()
+        || other_spk.is_p2sh()
+        || other_spk.is_p2pkh())
+    {
+        return Err(ProtoError::InvalidPsbt(
+            "recipient output scriptPubKey must be a standard spendable script (P2WPKH, P2TR, P2WSH, P2SH, or P2PKH)".into(),
+        ));
+    }
     if other_out.value.to_sat() < DUST_LIMIT_SAT {
         return Err(ProtoError::InvalidPsbt(format!(
             "recipient output ({} sat) is below dust limit ({DUST_LIMIT_SAT} sat)",
@@ -829,6 +1240,42 @@ pub fn merge_and_finalize_p2wpkh_psbt(
     base: &Psbt,
     partials: &[Psbt],
 ) -> Result<Transaction, ProtoError> {
+    if base.inputs.len() != base.unsigned_tx.input.len() {
+        return Err(ProtoError::InvalidPsbt(
+            "base PSBT input metadata count does not match unsigned_tx input count".into(),
+        ));
+    }
+
+    let required_sighash = PsbtSighashType::from(EcdsaSighashType::All);
+    for (input_idx, base_in) in base.inputs.iter().enumerate() {
+        if base_in
+            .sighash_type
+            .is_some_and(|ty| ty != required_sighash)
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "base PSBT input {input_idx} specifies non-SIGHASH_ALL sighash_type ({:?})",
+                base_in.sighash_type
+            )));
+        }
+        if base_in
+            .final_script_sig
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "base PSBT input {input_idx} contains non-empty final_script_sig"
+            )));
+        }
+        for sig in base_in.partial_sigs.values() {
+            if sig.sighash_type != EcdsaSighashType::All {
+                return Err(ProtoError::InvalidPsbt(format!(
+                    "base PSBT input {input_idx} partial signature uses non-SIGHASH_ALL ({:?})",
+                    sig.sighash_type
+                )));
+            }
+        }
+    }
+
     let mut merged = base.clone();
 
     for (partial_idx, partial) in partials.iter().enumerate() {
@@ -849,6 +1296,25 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             .zip(partial.inputs.iter())
             .enumerate()
         {
+            if src
+                .sighash_type
+                .is_some_and(|ty| ty != required_sighash)
+            {
+                return Err(ProtoError::InvalidPsbt(format!(
+                    "partial PSBT #{partial_idx} input {input_idx} specifies non-SIGHASH_ALL sighash_type ({:?})",
+                    src.sighash_type
+                )));
+            }
+            if src
+                .final_script_sig
+                .as_ref()
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(ProtoError::InvalidPsbt(format!(
+                    "partial PSBT #{partial_idx} input {input_idx} contains non-empty final_script_sig"
+                )));
+            }
+
             if let Some(ref src_utxo) = src.witness_utxo {
                 match &dst.witness_utxo {
                     Some(dst_utxo) if dst_utxo != src_utxo => {
@@ -862,6 +1328,12 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             }
 
             for (pubkey, sig) in &src.partial_sigs {
+                if sig.sighash_type != EcdsaSighashType::All {
+                    return Err(ProtoError::InvalidPsbt(format!(
+                        "partial PSBT #{partial_idx} input {input_idx} partial signature uses non-SIGHASH_ALL ({:?})",
+                        sig.sighash_type
+                    )));
+                }
                 if let Some(existing) = dst.partial_sigs.get(pubkey) {
                     if existing != sig {
                         return Err(ProtoError::InvalidPsbt(format!(
@@ -887,24 +1359,29 @@ pub fn merge_and_finalize_p2wpkh_psbt(
                     }
                 }
             }
-
-            if let Some(ref src_script_sig) = src.final_script_sig {
-                if !src_script_sig.is_empty() && dst.final_script_sig.is_none() {
-                    dst.final_script_sig = Some(src_script_sig.clone());
-                }
-            }
         }
     }
 
     // Finalize any P2WPKH inputs that have `partial_sigs` but no `final_script_witness` yet.
     for (input_idx, input) in merged.inputs.iter_mut().enumerate() {
-        let already_finalized = input
-            .final_script_witness
+        if input
+            .final_script_sig
             .as_ref()
-            .is_some_and(|w| !w.is_empty());
-        if already_finalized {
-            input.partial_sigs.clear();
-            continue;
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {input_idx} contains non-empty final_script_sig"
+            )));
+        }
+
+        if let Some(ref existing_witness) = input.final_script_witness {
+            if !existing_witness.is_empty() {
+                validate_p2wpkh_witness(input_idx, existing_witness, input.witness_utxo.as_ref())?;
+                input.partial_sigs.clear();
+                input.sighash_type = None;
+                input.bip32_derivation.clear();
+                continue;
+            }
         }
 
         if input.partial_sigs.is_empty() {
@@ -922,19 +1399,26 @@ pub fn merge_and_finalize_p2wpkh_psbt(
             .iter()
             .next()
             .expect("partial_sigs length checked == 1");
+        if sig.sighash_type != EcdsaSighashType::All {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {input_idx} partial signature uses non-SIGHASH_ALL ({:?})",
+                sig.sighash_type
+            )));
+        }
         let wpubkey_hash = pubkey.wpubkey_hash().map_err(|_| {
             ProtoError::InvalidPsbt(format!(
                 "input {input_idx} partial signature uses uncompressed pubkey (invalid for P2WPKH)"
             ))
         })?;
 
-        if let Some(ref utxo) = input.witness_utxo {
-            let expected_spk = ScriptBuf::new_p2wpkh(&wpubkey_hash);
-            if utxo.script_pubkey != expected_spk {
-                return Err(ProtoError::InvalidPsbt(format!(
-                    "input {input_idx} pubkey does not match P2WPKH witness_utxo scriptPubKey"
-                )));
-            }
+        let utxo = input.witness_utxo.as_ref().ok_or_else(|| {
+            ProtoError::InvalidPsbt(format!("input {input_idx} missing witness_utxo"))
+        })?;
+        let expected_spk = ScriptBuf::new_p2wpkh(&wpubkey_hash);
+        if utxo.script_pubkey != expected_spk {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {input_idx} pubkey does not match P2WPKH witness_utxo scriptPubKey"
+            )));
         }
 
         input.final_script_witness = Some(Witness::p2wpkh(&sig, &pubkey.inner));
@@ -944,14 +1428,19 @@ pub fn merge_and_finalize_p2wpkh_psbt(
     }
 
     let tx = merged
+        .clone()
         .extract_tx()
         .map_err(|err| ProtoError::InvalidPsbt(format!("failed to extract transaction: {err}")))?;
 
-    for (input_idx, txin) in tx.input.iter().enumerate() {
-        if txin.witness.is_empty() {
-            return Err(ProtoError::MissingSignature { input_index: input_idx });
-        }
+    if tx.compute_txid() != base.unsigned_tx.compute_txid() {
+        return Err(ProtoError::InvalidPsbt(format!(
+            "extracted transaction txid {} does not match base unsigned_tx txid {}",
+            tx.compute_txid(),
+            base.unsigned_tx.compute_txid()
+        )));
     }
+
+    verify_finalized_p2wpkh_tx(&tx, &merged)?;
 
     Ok(tx)
 }
@@ -1013,6 +1502,13 @@ pub fn psbt_from_base64(encoded: &str) -> Result<Psbt, ProtoError> {
 /// Serializes `tx` into canonical non-witness bytes and validates them with
 /// [`licash::chain::Transaction::parse`].
 pub fn canonical_stripped_tx(tx: &Transaction) -> Result<Vec<u8>, ProtoError> {
+    for (idx, input) in tx.input.iter().enumerate() {
+        if !input.script_sig.is_empty() {
+            return Err(ProtoError::InvalidPsbt(format!(
+                "input {idx} has non-empty script_sig (not a canonical witness-only transaction)"
+            )));
+        }
+    }
     let mut stripped = tx.clone();
     for input in &mut stripped.input {
         input.witness.clear();
@@ -2114,6 +2610,595 @@ mod tests {
             1_000,
         )
         .is_err());
+
+        // Non-P2WPKH input UTXOs rejected by both builders
+        let p2pkh_addr = Address::p2pkh(taker_in.pk, Network::Regtest);
+        let p2pkh_utxo = make_utxo(0xb9, 0, 100_000, &p2pkh_addr);
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            50_000,
+            1_000,
+            std::slice::from_ref(&p2pkh_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+        assert!(build_zero_change_payjoin(
+            PayJoinDirection::ChangeSweep,
+            50_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&p2pkh_utxo),
+            &maker_out.addr,
+            payee,
+            100,
+        )
+        .is_err());
+
+        let taker_non_p2wpkh = TakerContribution {
+            inputs: vec![p2pkh_utxo.clone()],
+            equal_address: recipient.addr.clone(),
+            change_address: taker_in.addr.clone(),
+            payment_sat: None,
+        };
+        let valid_maker = MakerContribution {
+            maker_id: "m".into(),
+            inputs: vec![maker_utxo.clone()],
+            equal_address: maker_out.addr.clone(),
+            licash_address: payee,
+            excess_sat: 0,
+            fee_sat: 100,
+        };
+        assert!(build_changeless_coinjoin(
+            RoundMode::CoinJoin,
+            50_000,
+            1_000,
+            &taker_non_p2wpkh,
+            std::slice::from_ref(&valid_maker),
+        )
+        .is_err());
+    }
+
+    fn sign_p2wpkh_input_with_sighash(
+        psbt: &Psbt,
+        input_index: usize,
+        key: &TestKey,
+        sighash_type: EcdsaSighashType,
+        finalize_directly: bool,
+    ) -> Psbt {
+        let secp = Secp256k1::new();
+        let mut partial = psbt.clone();
+        let utxo = partial.inputs[input_index]
+            .witness_utxo
+            .as_ref()
+            .expect("witness_utxo populated");
+        let mut cache = SighashCache::new(&partial.unsigned_tx);
+        let sighash = cache
+            .p2wpkh_signature_hash(input_index, &utxo.script_pubkey, utxo.value, sighash_type)
+            .unwrap();
+        let msg = Message::from_digest(sighash.to_byte_array());
+        let raw_sig = secp.sign_ecdsa(&msg, &key.sk);
+        let sig = EcdsaSignature {
+            signature: raw_sig,
+            sighash_type,
+        };
+
+        if finalize_directly {
+            partial.inputs[input_index].final_script_witness =
+                Some(Witness::p2wpkh(&sig, &key.pk.inner));
+        } else {
+            partial.inputs[input_index]
+                .partial_sigs
+                .insert(key.pk, sig);
+        }
+        partial
+    }
+
+    #[test]
+    fn non_sighash_all_rejected_across_verifiers_and_finalizer() {
+        let taker_in = test_key(121);
+        let recipient = test_key(122);
+        let maker_in = test_key(123);
+        let maker_out = test_key(124);
+        let taker_licash = licash_addr(121);
+        let maker_licash = licash_addr(124);
+
+        let taker_utxo = make_utxo(0xc1, 0, 150_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xc3, 0, 80_000, &maker_in.addr);
+
+        let mut rng = StdRng::seed_from_u64(4242);
+        let built_sweep = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            90_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            taker_licash,
+            300,
+            &mut rng,
+        )
+        .unwrap();
+
+        let bad_sighash = PsbtSighashType::from(EcdsaSighashType::NonePlusAnyoneCanPay);
+
+        // 1. verify_sweep_payjoin_psbt rejects SIGHASH_NONE | ANYONECANPAY on any input
+        let mut sweep_bad_sighash = built_sweep.psbt.clone();
+        sweep_bad_sighash.inputs[0].sighash_type = Some(bad_sighash);
+        assert!(verify_sweep_payjoin_psbt(
+            &sweep_bad_sighash,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            built_sweep.maker_output_sat,
+            Some(taker_utxo.to_outpoint().unwrap()),
+        )
+        .is_err());
+
+        // 2. verify_maker_psbt rejects SIGHASH_NONE | ANYONECANPAY on any input
+        let built_topup = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::TopUp,
+            160_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            maker_licash,
+            250,
+            &mut rng,
+        )
+        .unwrap();
+        let mut topup_bad_sighash = built_topup.psbt.clone();
+        topup_bad_sighash.inputs[1].sighash_type = Some(bad_sighash);
+        assert!(verify_maker_psbt(
+            &topup_bad_sighash,
+            RoundMode::PayJoin,
+            built_topup.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+        )
+        .is_err());
+
+        // 3. merge_and_finalize_p2wpkh_psbt rejects SIGHASH_NONE | ANYONECANPAY in partial_sigs
+        //    and in pre-finalized final_script_witness
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+        let taker_idx = built_sweep
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        let maker_idx = 1 - taker_idx;
+
+        let maker_ok = sign_p2wpkh_input(&built_sweep.psbt, maker_idx, &maker_in, false);
+        let taker_bad_partial = sign_p2wpkh_input_with_sighash(
+            &built_sweep.psbt,
+            taker_idx,
+            &taker_in,
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            false,
+        );
+        assert!(merge_and_finalize_p2wpkh_psbt(
+            &built_sweep.psbt,
+            &[taker_bad_partial, maker_ok.clone()],
+        )
+        .is_err());
+
+        let taker_bad_witness = sign_p2wpkh_input_with_sighash(
+            &built_sweep.psbt,
+            taker_idx,
+            &taker_in,
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            true,
+        );
+        assert!(merge_and_finalize_p2wpkh_psbt(
+            &built_sweep.psbt,
+            &[taker_bad_witness, maker_ok],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unsigned_psbt_invariants_and_final_script_sig_rejected() {
+        let taker_in = test_key(131);
+        let recipient = test_key(132);
+        let maker_in = test_key(133);
+        let maker_out = test_key(134);
+        let taker_licash = licash_addr(131);
+
+        let taker_utxo = make_utxo(0xd1, 0, 150_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xd3, 0, 80_000, &maker_in.addr);
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+
+        let mut rng = StdRng::seed_from_u64(5150);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            90_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            taker_licash,
+            300,
+            &mut rng,
+        )
+        .unwrap();
+
+        let check_rejected_both = |psbt: &Psbt| {
+            assert!(verify_maker_psbt(
+                psbt,
+                RoundMode::PayJoin,
+                built.maker_output_sat,
+                std::slice::from_ref(&maker_utxo),
+                &maker_out.addr,
+            )
+            .is_err());
+            assert!(verify_sweep_payjoin_psbt(
+                psbt,
+                std::slice::from_ref(&maker_utxo),
+                &maker_out.addr,
+                built.maker_output_sat,
+                Some(taker_op),
+            )
+            .is_err());
+        };
+
+        // Non-v2 version rejected
+        let mut bad_ver = built.psbt.clone();
+        bad_ver.unsigned_tx.version = Version::ONE;
+        check_rejected_both(&bad_ver);
+
+        // Non-zero locktime rejected
+        let mut bad_lt = built.psbt.clone();
+        bad_lt.unsigned_tx.lock_time = LockTime::from_height(100).unwrap();
+        check_rejected_both(&bad_lt);
+
+        // BIP-68 relative locktime sequence rejected
+        let mut bad_seq = built.psbt.clone();
+        bad_seq.unsigned_tx.input[0].sequence = Sequence::from_height(10);
+        check_rejected_both(&bad_seq);
+
+        // Sweep PayJoin also rejects non-RBF final sequence (0xffffffff)
+        let mut non_rbf = built.psbt.clone();
+        non_rbf.unsigned_tx.input[0].sequence = Sequence::MAX;
+        assert!(verify_sweep_payjoin_psbt(
+            &non_rbf,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Sweep PayJoin rejects non-standard OP_RETURN recipient output
+        let mut op_return_recipient = built.psbt.clone();
+        for out in &mut op_return_recipient.unsigned_tx.output {
+            if out.script_pubkey == recipient.addr.script_pubkey() {
+                out.script_pubkey = ScriptBuf::new_op_return(b"burn");
+            }
+        }
+        assert!(verify_sweep_payjoin_psbt(
+            &op_return_recipient,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            built.maker_output_sat,
+            Some(taker_op),
+        )
+        .is_err());
+
+        // Dirty PSBT input maps rejected (partial_sigs, final_script_witness, final_script_sig,
+        // non_witness_utxo, redeem_script, witness_script)
+        let dirty_partial = sign_p2wpkh_input(&built.psbt, 0, &taker_in, false);
+        check_rejected_both(&dirty_partial);
+
+        let dirty_final_wit = sign_p2wpkh_input(&built.psbt, 0, &taker_in, true);
+        check_rejected_both(&dirty_final_wit);
+
+        let mut dirty_final_ss = built.psbt.clone();
+        dirty_final_ss.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        check_rejected_both(&dirty_final_ss);
+
+        let mut dirty_non_wit = built.psbt.clone();
+        dirty_non_wit.inputs[0].non_witness_utxo = Some(built.psbt.unsigned_tx.clone());
+        check_rejected_both(&dirty_non_wit);
+
+        let mut dirty_redeem = built.psbt.clone();
+        dirty_redeem.inputs[0].redeem_script = Some(ScriptBuf::from_bytes(vec![0x51]));
+        check_rejected_both(&dirty_redeem);
+
+        let mut dirty_wit_script = built.psbt.clone();
+        dirty_wit_script.inputs[0].witness_script = Some(ScriptBuf::from_bytes(vec![0x51]));
+        check_rejected_both(&dirty_wit_script);
+
+        // Non-empty final_script_sig rejected by merge_and_finalize_p2wpkh_psbt
+        let taker_idx = built
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        let maker_idx = 1 - taker_idx;
+        let mut taker_with_ss = sign_p2wpkh_input(&built.psbt, taker_idx, &taker_in, false);
+        taker_with_ss.inputs[taker_idx].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let maker_ok = sign_p2wpkh_input(&built.psbt, maker_idx, &maker_in, false);
+        assert!(merge_and_finalize_p2wpkh_psbt(
+            &built.psbt,
+            &[taker_with_ss, maker_ok],
+        )
+        .is_err());
+
+        // canonical_stripped_tx rejects non-empty script_sig
+        let mut tx_with_ss = built.psbt.unsigned_tx.clone();
+        tx_with_ss.input[0].script_sig = ScriptBuf::from_bytes(vec![0x51]);
+        assert!(canonical_stripped_tx(&tx_with_ss).is_err());
+    }
+
+    #[test]
+    fn verify_maker_psbt_with_policy_enforces_taker_input_podle_and_exact_outputs() {
+        let taker_in = test_key(141);
+        let recipient = test_key(142);
+        let maker_in = test_key(143);
+        let maker_out = test_key(144);
+        let extra_out_addr = test_key(145);
+        let maker_licash = licash_addr(144);
+
+        let taker_utxo = make_utxo(0xe1, 0, 60_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xe3, 0, 100_000, &maker_in.addr);
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+        let maker_op = maker_utxo.to_outpoint().unwrap();
+
+        let mut rng = StdRng::seed_from_u64(6060);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::TopUp,
+            80_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            maker_licash,
+            250,
+            &mut rng,
+        )
+        .unwrap();
+
+        // Happy path: policy passes with required PoDLE outpoint and exact_output_count = Some(2)
+        verify_maker_psbt_with_policy(
+            &built.psbt,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            1,
+            Some(taker_op),
+            Some(2),
+        )
+        .unwrap();
+
+        // 1. Rejects zero-taker-input tx (maker inputs only)
+        let mut zero_taker = built.psbt.clone();
+        let taker_idx = zero_taker
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        zero_taker.unsigned_tx.input.remove(taker_idx);
+        zero_taker.inputs.remove(taker_idx);
+        assert!(verify_maker_psbt_with_policy(
+            &zero_taker,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            1,
+            None,
+            Some(2),
+        )
+        .is_err());
+
+        // 2. Rejects missing PoDLE outpoint (and PoDLE outpoint equal to a maker input)
+        let missing_op = OutPoint {
+            txid: Txid::from_byte_array([0xfe; 32]),
+            vout: 0,
+        };
+        assert!(verify_maker_psbt_with_policy(
+            &built.psbt,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            1,
+            Some(missing_op),
+            Some(2),
+        )
+        .is_err());
+        assert!(verify_maker_psbt_with_policy(
+            &built.psbt,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            1,
+            Some(maker_op),
+            Some(2),
+        )
+        .is_err());
+
+        // 3. Rejects 3-output TopUp when exact_output_count = Some(2)
+        let mut three_out = built.psbt.clone();
+        three_out.unsigned_tx.output.push(TxOut {
+            value: Amount::from_sat(1_000),
+            script_pubkey: extra_out_addr.addr.script_pubkey(),
+        });
+        assert!(verify_maker_psbt_with_policy(
+            &three_out,
+            RoundMode::PayJoin,
+            built.maker_output_sat,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            1,
+            Some(taker_op),
+            Some(2),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn verify_finalized_p2wpkh_tx_accepts_valid_and_rejects_unsigned_or_bad_sighash() {
+        let taker_in = test_key(151);
+        let recipient = test_key(152);
+        let maker_in = test_key(153);
+        let maker_out = test_key(154);
+        let taker_licash = licash_addr(151);
+
+        let taker_utxo = make_utxo(0xf1, 0, 150_000, &taker_in.addr);
+        let maker_utxo = make_utxo(0xf3, 0, 80_000, &maker_in.addr);
+        let taker_op = taker_utxo.to_outpoint().unwrap();
+
+        let mut rng = StdRng::seed_from_u64(7070);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            90_000,
+            1_000,
+            std::slice::from_ref(&taker_utxo),
+            &recipient.addr,
+            std::slice::from_ref(&maker_utxo),
+            &maker_out.addr,
+            taker_licash,
+            300,
+            &mut rng,
+        )
+        .unwrap();
+
+        let taker_idx = built
+            .psbt
+            .unsigned_tx
+            .input
+            .iter()
+            .position(|i| i.previous_output == taker_op)
+            .unwrap();
+        let maker_idx = 1 - taker_idx;
+
+        let taker_partial = sign_p2wpkh_input(&built.psbt, taker_idx, &taker_in, false);
+        let maker_partial = sign_p2wpkh_input(&built.psbt, maker_idx, &maker_in, true);
+        let final_tx =
+            merge_and_finalize_p2wpkh_psbt(&built.psbt, &[taker_partial, maker_partial]).unwrap();
+
+        // 1. Valid finalized tx passes
+        verify_finalized_p2wpkh_tx(&final_tx, &built.psbt).unwrap();
+
+        // 2. Unsigned tx has the IDENTICAL SegWit txid, yet MUST be rejected!
+        let unsigned_tx = built.psbt.unsigned_tx.clone();
+        assert_eq!(unsigned_tx.compute_txid(), final_tx.compute_txid());
+        assert!(verify_finalized_p2wpkh_tx(&unsigned_tx, &built.psbt).is_err());
+
+        // 3. Bad sighash byte in witness signature rejected
+        let mut bad_sighash_tx = final_tx.clone();
+        let bad_wit_psbt = sign_p2wpkh_input_with_sighash(
+            &built.psbt,
+            taker_idx,
+            &taker_in,
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            true,
+        );
+        bad_sighash_tx.input[taker_idx].witness = bad_wit_psbt.inputs[taker_idx]
+            .final_script_witness
+            .clone()
+            .unwrap();
+        assert!(verify_finalized_p2wpkh_tx(&bad_sighash_tx, &built.psbt).is_err());
+
+        // 4. Wrong pubkey in witness rejected
+        let mut wrong_pk_tx = final_tx.clone();
+        let wrong_wit_psbt = sign_p2wpkh_input(&built.psbt, taker_idx, &maker_in, true);
+        wrong_pk_tx.input[taker_idx].witness = wrong_wit_psbt.inputs[taker_idx]
+            .final_script_witness
+            .clone()
+            .unwrap();
+        assert!(verify_finalized_p2wpkh_tx(&wrong_pk_tx, &built.psbt).is_err());
+    }
+
+    #[test]
+    fn estimate_p2wpkh_tx_vbytes_for_outputs_and_large_varints() {
+        let secp = Secp256k1::new();
+        let k = test_key(161);
+        let p2wpkh_spk = k.addr.script_pubkey(); // 22 bytes -> 31B output (124 WU)
+        let (xonly, _parity) = k.pk.inner.x_only_public_key();
+        let p2tr_addr = Address::p2tr(&secp, xonly, None, Network::Regtest);
+        let p2tr_spk = p2tr_addr.script_pubkey(); // 34 bytes -> 43B output (172 WU)
+        let p2wsh_spk = ScriptBuf::new_p2wsh(&bitcoin::WScriptHash::from_byte_array([0x11; 32])); // 34 bytes -> 43B output (172 WU)
+        let p2pkh_spk = Address::p2pkh(k.pk, Network::Regtest).script_pubkey(); // 25 bytes -> 34B output (136 WU)
+        let p2sh_spk = ScriptBuf::new_p2sh(&bitcoin::ScriptHash::from_byte_array([0x22; 20])); // 23 bytes -> 32B output (128 WU)
+
+        // Verify raw script lengths
+        assert_eq!(p2wpkh_spk.len(), 22);
+        assert_eq!(p2tr_spk.len(), 34);
+        assert_eq!(p2wsh_spk.len(), 34);
+        assert_eq!(p2pkh_spk.len(), 25);
+        assert_eq!(p2sh_spk.len(), 23);
+
+        // 2-in, 1-P2WPKH + 1-P2TR: (42 + 544 + 124 + 172) = 882 WU -> ceil(882 / 4) = 221 vB
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2tr_spk.as_script()]),
+            221
+        );
+        // 2-in, 1-P2WPKH + 1-P2WSH: same 43-byte output -> 221 vB
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2wsh_spk.as_script()]),
+            221
+        );
+        // 2-in, 1-P2WPKH + 1-P2PKH: (42 + 544 + 124 + 136) = 846 WU -> ceil(846 / 4) = 212 vB
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2pkh_spk.as_script()]),
+            212
+        );
+        // 2-in, 1-P2WPKH + 1-P2SH: (42 + 544 + 124 + 128) = 838 WU -> ceil(838 / 4) = 210 vB
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes_for_outputs(2, &[p2wpkh_spk.as_script(), p2sh_spk.as_script()]),
+            210
+        );
+
+        // CompactSize boundary at 252 vs 253 inputs/outputs (+2 base bytes = +8 WU = +2 vB)
+        // 252-in, 2-out: (42 + 272*252 + 124*2) = 68_834 WU -> ceil(68_834 / 4) = 17_209 vB
+        assert_eq!(estimate_p2wpkh_tx_vbytes(252, 2), 17_209);
+        // 253-in, 2-out: (4*(4+3+1+4)+2 + 272*253 + 124*2) = (50 + 68_816 + 248) = 69_114 WU -> 17_279 vB
+        assert_eq!(estimate_p2wpkh_tx_vbytes(253, 2), 17_279);
+        // 2-in, 253 P2WPKH outputs matches estimate_p2wpkh_tx_vbytes(2, 253)
+        let many_outputs: Vec<&Script> = vec![p2wpkh_spk.as_script(); 253];
+        assert_eq!(
+            estimate_p2wpkh_tx_vbytes_for_outputs(2, &many_outputs),
+            estimate_p2wpkh_tx_vbytes(2, 253)
+        );
+        // 2-in, 253-out: (50 + 544 + 31_372) = 31_966 WU -> ceil(31_966 / 4) = 7_992 vB
+        assert_eq!(estimate_p2wpkh_tx_vbytes(2, 253), 7_992);
+
+        // estimate_p2wpkh_psbt_vbytes matches estimate_p2wpkh_tx_vbytes_for_outputs on a real P2TR PayJoin PSBT
+        let taker_in = test_key(162);
+        let maker_in = test_key(163);
+        let maker_out = test_key(164);
+        let mut rng = StdRng::seed_from_u64(8080);
+        let built = build_zero_change_payjoin_with_rng(
+            PayJoinDirection::ChangeSweep,
+            90_000,
+            1_000,
+            &[make_utxo(0xa5, 0, 150_000, &taker_in.addr)],
+            &p2tr_addr,
+            &[make_utxo(0xa6, 0, 80_000, &maker_in.addr)],
+            &maker_out.addr,
+            licash_addr(162),
+            300,
+            &mut rng,
+        )
+        .unwrap();
+        assert_eq!(estimate_p2wpkh_psbt_vbytes(&built.psbt), 221);
     }
 }
 

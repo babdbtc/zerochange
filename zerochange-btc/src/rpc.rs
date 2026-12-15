@@ -12,6 +12,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use bitcoin::block::Header;
 use bitcoin::consensus;
+use bitcoin::psbt::PsbtSighashType;
+use bitcoin::sighash::EcdsaSighashType;
 use bitcoin::{
     Address, Amount, Block, BlockHash, Network, OutPoint, Psbt, ScriptBuf, Transaction, TxOut, Txid,
 };
@@ -272,11 +274,8 @@ pub fn btc_per_kvb_to_sat_per_vb(rate: f64) -> Option<u64> {
     if !rate.is_finite() || rate <= 0.0 {
         return None;
     }
-    let sat_per_vb = rate * 100_000.0;
-    if !sat_per_vb.is_finite() || sat_per_vb > u64::MAX as f64 {
-        return None;
-    }
-    Some((sat_per_vb.ceil() as u64).max(1))
+    let sat_per_kvb = Amount::from_btc(rate).ok()?.to_sat();
+    Some(sat_per_kvb.div_ceil(1_000).max(1))
 }
 
 impl CoreRpcBackend {
@@ -453,11 +452,15 @@ impl CoreRpcBackend {
             .map_err(|e| BtcError::Address(e.to_string()))
     }
 
-    async fn get_txout_impl(&self, outpoint: OutPoint) -> Result<Option<TxOut>, BtcError> {
+    async fn get_txout_with_mempool(
+        &self,
+        outpoint: OutPoint,
+        include_mempool: bool,
+    ) -> Result<Option<TxOut>, BtcError> {
         let res: Option<RpcTxOut> = self
             .call_nullable(
                 "gettxout",
-                json!([outpoint.txid.to_string(), outpoint.vout, true]),
+                json!([outpoint.txid.to_string(), outpoint.vout, include_mempool]),
             )
             .await?;
         match res {
@@ -480,7 +483,24 @@ impl CoreRpcBackend {
         psbt: &Psbt,
         inputs_to_sign: &[OutPoint],
     ) -> Result<Psbt, BtcError> {
+        if psbt.inputs.len() != psbt.unsigned_tx.input.len() {
+            return Err(BtcError::Psbt(
+                "PSBT input metadata length mismatch".into(),
+            ));
+        }
         let allowed: HashSet<OutPoint> = inputs_to_sign.iter().copied().collect();
+        for (idx, txin) in psbt.unsigned_tx.input.iter().enumerate() {
+            if !allowed.contains(&txin.previous_output) {
+                continue;
+            }
+            if let Some(ty) = psbt.inputs[idx].sighash_type {
+                if ty != PsbtSighashType::from(EcdsaSighashType::All) {
+                    return Err(BtcError::Signing(format!(
+                        "refusing to sign input {idx} with non-SIGHASH_ALL sighash type {ty}"
+                    )));
+                }
+            }
+        }
         let psbt_b64 = BASE64_STANDARD.encode(psbt.serialize());
         // Pass finalize=false so partial_sigs remain intact for multi-party PSBTs.
         let processed: RpcWalletProcessPsbt = self
@@ -582,20 +602,30 @@ impl CoreRpcBackend {
     }
 
     async fn estimate_feerate_sat_per_vb_impl(&self, conf_target: u32) -> Result<u64, BtcError> {
-        let target = conf_target.max(1);
+        let target = conf_target.clamp(1, 1008);
         let est: RpcEstimateSmartFee = self
             .call("estimatesmartfee", json!([target, "CONSERVATIVE"]))
             .await?;
-        if let Some(sat_per_vb) = est.feerate.and_then(btc_per_kvb_to_sat_per_vb) {
-            return Ok(sat_per_vb);
-        }
+        let smart_fee = est.feerate.and_then(btc_per_kvb_to_sat_per_vb);
 
-        let mempool: RpcMempoolInfo = self.call("getmempoolinfo", json!([])).await?;
-        let min_fee = mempool.mempoolminfee.and_then(btc_per_kvb_to_sat_per_vb);
-        let relay_fee = mempool.minrelaytxfee.and_then(btc_per_kvb_to_sat_per_vb);
-        Ok(match (min_fee, relay_fee) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) | (None, Some(a)) => a,
+        let mempool_floor = match self.call::<RpcMempoolInfo>("getmempoolinfo", json!([])).await {
+            Ok(mempool) => {
+                let min_fee = mempool.mempoolminfee.and_then(btc_per_kvb_to_sat_per_vb);
+                let relay_fee = mempool.minrelaytxfee.and_then(btc_per_kvb_to_sat_per_vb);
+                match (min_fee, relay_fee) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
+            Err(_) if smart_fee.is_some() => None,
+            Err(err) => return Err(err),
+        };
+
+        Ok(match (smart_fee, mempool_floor) {
+            (Some(s), Some(m)) => s.max(m).max(1),
+            (Some(s), None) => s.max(1),
+            (None, Some(m)) => m.max(1),
             (None, None) => 1,
         })
     }
@@ -614,7 +644,14 @@ impl ChainSource for CoreRpcBackend {
         &self,
         outpoint: OutPoint,
     ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
-        Box::pin(self.get_txout_impl(outpoint))
+        Box::pin(self.get_txout_with_mempool(outpoint, true))
+    }
+
+    fn get_confirmed_txout(
+        &self,
+        outpoint: OutPoint,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<TxOut>, BtcError>> + Send + '_>> {
+        Box::pin(self.get_txout_with_mempool(outpoint, false))
     }
 
     fn broadcast(
@@ -889,7 +926,8 @@ mod tests {
                 }
                 "gettxout" => {
                     let vout = params[1].as_u64().unwrap();
-                    if vout == 99 {
+                    let include_mempool = params[2].as_bool().unwrap();
+                    if vout == 99 || (vout == 7 && include_mempool) {
                         (200, json!({"result": null, "error": null, "id": id}))
                     } else {
                         (
@@ -988,6 +1026,21 @@ mod tests {
         assert_eq!(present.value, Amount::from_sat(100_000));
         assert_eq!(present.script_pubkey, sample_addr.script_pubkey());
 
+        // vout 7 simulates a confirmed UTXO spent in mempool: get_txout(true) -> None,
+        // get_confirmed_txout(false) -> Some.
+        let mempool_spent_op = OutPoint::new(
+            Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap(),
+            7,
+        );
+        assert!(rpc.get_txout(mempool_spent_op).await.unwrap().is_none());
+        let confirmed_only = rpc
+            .get_confirmed_txout(mempool_spent_op)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(confirmed_only.value, Amount::from_sat(100_000));
+
         let rpc_cp = rpc.checkpoint(3).await.unwrap();
         let sim_cp = sim.checkpoint(3).unwrap();
         assert_eq!(rpc_cp.commitment(), sim_cp.commitment());
@@ -1022,8 +1075,12 @@ mod tests {
     fn btc_per_kvb_conversion_cases() {
         assert_eq!(btc_per_kvb_to_sat_per_vb(0.00001), Some(1));
         assert_eq!(btc_per_kvb_to_sat_per_vb(0.000001), Some(1));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.00000001), Some(1));
         assert_eq!(btc_per_kvb_to_sat_per_vb(0.000015), Some(2));
         assert_eq!(btc_per_kvb_to_sat_per_vb(0.00025), Some(25));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.00051), Some(51));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(0.00102), Some(102));
+        assert_eq!(btc_per_kvb_to_sat_per_vb(184_467_440_737_095.53), None);
         assert_eq!(btc_per_kvb_to_sat_per_vb(0.0), None);
         assert_eq!(btc_per_kvb_to_sat_per_vb(-0.00001), None);
         assert_eq!(btc_per_kvb_to_sat_per_vb(f64::NAN), None);
@@ -1032,8 +1089,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_rpc_sign_psbt_inputs_refuses_non_sighash_all_before_rpc() {
+        // Server panics if any RPC call is made — rejection must happen client-side first.
+        let url = spawn_mock_rpc_server(move |_headers, req| {
+            panic!("unexpected RPC call: {}", req["method"]);
+        })
+        .await;
+        let rpc = CoreRpcBackend::new(&url, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+            .unwrap();
+
+        let op = OutPoint::new(
+            Txid::from_str("0000000000000000000000000000000000000000000000000000000000000001")
+                .unwrap(),
+            0,
+        );
+        let unsigned = Transaction {
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn {
+                previous_output: op,
+                script_sig: ScriptBuf::new(),
+                sequence: bitcoin::Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: bitcoin::Witness::new(),
+            }],
+            output: vec![],
+        };
+
+        for bad_ty in [
+            EcdsaSighashType::NonePlusAnyoneCanPay,
+            EcdsaSighashType::Single,
+        ] {
+            let mut psbt = Psbt::from_unsigned_tx(unsigned.clone()).unwrap();
+            psbt.inputs[0].sighash_type = Some(PsbtSighashType::from(bad_ty));
+            let err = rpc.sign_psbt_inputs(&psbt, &[op]).await.unwrap_err();
+            assert!(
+                matches!(err, BtcError::Signing(_)),
+                "expected Signing error for {bad_ty:?}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn core_rpc_estimate_feerate_smartfee_and_mempool_fallback() {
-        // 1. estimatesmartfee returns a valid rate (clamping conf_target 0 -> 1).
+        // 1. estimatesmartfee returns a valid rate (clamping conf_target 0 -> 1); lower mempoolminfee does not reduce it.
         let url_smart = spawn_mock_rpc_server(move |_headers, req| {
             let method = req["method"].as_str().unwrap();
             let params = req["params"].as_array().unwrap();
@@ -1047,6 +1145,10 @@ mod tests {
                         json!({"result": {"feerate": 0.000125, "blocks": 1}, "error": null, "id": id}),
                     )
                 }
+                "getmempoolinfo" => (
+                    200,
+                    json!({"result": {"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}, "error": null, "id": id}),
+                ),
                 other => panic!("unexpected RPC method: {other}"),
             }
         })
@@ -1056,7 +1158,62 @@ mod tests {
                 .unwrap();
         assert_eq!(rpc_smart.estimate_feerate_sat_per_vb(0).await.unwrap(), 13);
 
-        // 2. estimatesmartfee omits feerate -> falls back to getmempoolinfo.
+        // 2. conf_target > 1008 clamps to 1008, and higher mempoolminfee overrides lower estimatesmartfee.
+        let url_spike = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let params = req["params"].as_array().unwrap();
+            let id = req["id"].clone();
+            match method {
+                "estimatesmartfee" => {
+                    assert_eq!(params[0].as_u64(), Some(1008));
+                    assert_eq!(params[1].as_str(), Some("CONSERVATIVE"));
+                    (
+                        200,
+                        json!({"result": {"feerate": 0.00005, "blocks": 1008}, "error": null, "id": id}),
+                    )
+                }
+                "getmempoolinfo" => (
+                    200,
+                    json!({"result": {"mempoolminfee": 0.00051, "minrelaytxfee": 0.00001}, "error": null, "id": id}),
+                ),
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+        let rpc_spike =
+            CoreRpcBackend::new(&url_spike, Network::Regtest, ChainProfile::Core30DefaultRegtest)
+                .unwrap();
+        assert_eq!(rpc_spike.estimate_feerate_sat_per_vb(5000).await.unwrap(), 51);
+
+        // 3. getmempoolinfo RPC error is ignored when estimatesmartfee already succeeded.
+        let url_best_effort = spawn_mock_rpc_server(move |_headers, req| {
+            let method = req["method"].as_str().unwrap();
+            let id = req["id"].clone();
+            match method {
+                "estimatesmartfee" => (
+                    200,
+                    json!({"result": {"feerate": 0.000125, "blocks": 2}, "error": null, "id": id}),
+                ),
+                "getmempoolinfo" => (
+                    500,
+                    json!({"result": null, "error": {"code": -1, "message": "mempool disabled"}, "id": id}),
+                ),
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .await;
+        let rpc_best_effort = CoreRpcBackend::new(
+            &url_best_effort,
+            Network::Regtest,
+            ChainProfile::Core30DefaultRegtest,
+        )
+        .unwrap();
+        assert_eq!(
+            rpc_best_effort.estimate_feerate_sat_per_vb(2).await.unwrap(),
+            13
+        );
+
+        // 4. estimatesmartfee omits feerate -> falls back to getmempoolinfo.
         let url_mempool = spawn_mock_rpc_server(move |_headers, req| {
             let method = req["method"].as_str().unwrap();
             let params = req["params"].as_array().unwrap();
@@ -1086,7 +1243,7 @@ mod tests {
         .unwrap();
         assert_eq!(rpc_mempool.estimate_feerate_sat_per_vb(6).await.unwrap(), 4);
 
-        // 3. Both estimatesmartfee and getmempoolinfo lack positive fees -> floor at 1 sat/vB.
+        // 5. Both estimatesmartfee and getmempoolinfo lack positive fees -> floor at 1 sat/vB.
         let url_floor = spawn_mock_rpc_server(move |_headers, req| {
             let method = req["method"].as_str().unwrap();
             let id = req["id"].clone();
