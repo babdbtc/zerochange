@@ -22,7 +22,7 @@ use zerochange_btc::{
 };
 use zerochange_core::{
     CoinJoinOutcome, HeadroomContext, HeadroomProvider, HttpTransport, MakerConfig, MakerService,
-    RoundConfig, TakerClient,
+    RecoveryAction, RoundConfig, TakerClient, TakerRoundState,
 };
 use zerochange_proto::{
     build_changeless_coinjoin, psbt_to_base64, AbortRequest, FillRequest, MakerContribution,
@@ -1606,4 +1606,467 @@ async fn bdk_taker_and_maker_changeless_coinjoin_with_podle() {
 
     let taker_lock = taker_licash.wallet.follow_lock(&lock_id).await.unwrap();
     assert_eq!(taker_lock.state, LockState::Paid(txid.to_byte_array()));
+}
+
+/// [`BitcoinWallet`] that refuses all signing/key calls to prove crash recovery works purely from
+/// persisted finalized / pre-signed transactions without needing Bitcoin wallet signing keys.
+struct NoSigningWallet;
+
+impl BitcoinWallet for NoSigningWallet {
+    fn list_unspent(
+        &self,
+        _min_conf: u32,
+    ) -> BoxFuture<'_, Result<Vec<zerochange_btc::WalletUtxo>, BtcError>> {
+        Box::pin(async { Err(BtcError::Signing("wallet keys unavailable during recovery".into())) })
+    }
+
+    fn fresh_address(&self) -> BoxFuture<'_, Result<Address, BtcError>> {
+        Box::pin(async { Err(BtcError::Signing("wallet keys unavailable during recovery".into())) })
+    }
+
+    fn sign_psbt_inputs(
+        &self,
+        _psbt: &bitcoin::Psbt,
+        _inputs_to_sign: &[OutPoint],
+    ) -> BoxFuture<'_, Result<bitcoin::Psbt, BtcError>> {
+        Box::pin(async { Err(BtcError::Signing("recovery must not require signing keys".into())) })
+    }
+
+    fn secret_key_for_outpoint(
+        &self,
+        _outpoint: OutPoint,
+    ) -> BoxFuture<'_, Result<Option<[u8; 32]>, BtcError>> {
+        Box::pin(async { Err(BtcError::Signing("recovery must not require secret keys".into())) })
+    }
+}
+
+/// [`ChainSource`] wrapper that notifies `hit` when `broadcast` is called and then suspends
+/// indefinitely so a test can cancel `run_round` mid-broadcast (simulating a hard process kill
+/// immediately after `TakerRoundState::Finalized` is persisted).
+struct HangOnBroadcastChain {
+    inner: SimChain,
+    hit: Arc<tokio::sync::Notify>,
+}
+
+impl ChainSource for HangOnBroadcastChain {
+    fn network(&self) -> Network {
+        self.inner.network()
+    }
+
+    fn tip(&self) -> BoxFuture<'_, Result<ChainTip, BtcError>> {
+        ChainSource::tip(&self.inner)
+    }
+
+    fn get_txout(&self, outpoint: OutPoint) -> BoxFuture<'_, Result<Option<TxOut>, BtcError>> {
+        ChainSource::get_txout(&self.inner, outpoint)
+    }
+
+    fn broadcast(&self, _tx: &Transaction) -> BoxFuture<'_, Result<Txid, BtcError>> {
+        let hit = Arc::clone(&self.hit);
+        Box::pin(async move {
+            hit.notify_one();
+            std::future::pending::<Result<Txid, BtcError>>().await
+        })
+    }
+
+    fn checkpoint(
+        &self,
+        height: u32,
+    ) -> BoxFuture<'_, Result<licash::chain::Checkpoint, BtcError>> {
+        ChainSource::checkpoint(&self.inner, height)
+    }
+}
+
+/// Simulates a Taker crash after creating the LiCash `tx-lock` (before Taker signing/broadcast),
+/// then restarts against the persisted SQLite recovery DB with NO Bitcoin signing keys and
+/// verifies `recover_rounds()` broadcasts the pre-signed conflict tx and refunds the lock.
+#[tokio::test]
+async fn taker_crash_after_lock_recovers_via_presigned_conflict_without_keys() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 5_500_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 191, None).await;
+    let initial_ecash = 500_000u64;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), initial_ecash);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let maker = spawn_maker(&hub, &sim, 192, default_maker_config("maker-1"), 5_060_000).await;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "zerochange-taker-crash-lock-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state_db = temp_dir.join("taker.sqlite");
+    let depth = 1u32;
+
+    let (round_id, lock_id) = {
+        let transport = HttpTransport::direct(vec![maker.url.clone()]).unwrap();
+        let taker = TakerClient::open(
+            taker_licash.wallet.clone(),
+            taker_btc.clone(),
+            Some(&state_db),
+        )
+        .expect("open taker with state DB");
+
+        // `skip_broadcast_for_test` stops right after Maker signing while `state == Locked`.
+        let outcome = taker
+            .run_round(
+                &transport,
+                &RoundConfig {
+                    hub_url: HUB_URL.to_string(),
+                    mode: RoundMode::CoinJoin,
+                    equal_sat: 5_000_000,
+                    payment_sat: None,
+                    miner_fee_sat: 2_000,
+                    conflict_fee_sat: 1_000,
+                    min_makers: 1,
+                    lock_expiry_blocks: 40,
+                    min_depth: depth,
+                    min_confirmations: 1,
+                    recipient_address: None,
+                    skip_broadcast_for_test: true,
+                },
+            )
+            .await
+            .expect("run_round paused after lock");
+
+        match outcome {
+            CoinJoinOutcome::WithheldForTest {
+                round_id, lock_id, ..
+            } => (round_id, lock_id),
+            other => panic!("expected WithheldForTest, got {other:?}"),
+        }
+        // Original `TakerClient` dropped here (simulating process crash).
+    };
+
+    // Restart with a keyless read-only ChainSource backend against the same SQLite recovery DB.
+    let keyless_btc = Arc::new(SplitBackend::new(sim.clone(), NoSigningWallet));
+    let recovered_taker = TakerClient::open(
+        taker_licash.wallet.clone(),
+        keyless_btc,
+        Some(&state_db),
+    )
+    .expect("reopen taker with state DB");
+
+    let interrupted = recovered_taker.interrupted_rounds().unwrap();
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].round_id, round_id);
+    assert_eq!(interrupted[0].state, TakerRoundState::Locked);
+
+    // First recovery pass broadcasts the pre-signed conflict tx without touching signing keys.
+    let first_pass = recovered_taker
+        .recover_rounds()
+        .await
+        .expect("first recover_rounds");
+    assert_eq!(first_pass.len(), 1);
+    assert_eq!(first_pass[0].previous_state, TakerRoundState::Locked);
+    assert_eq!(first_pass[0].current_state, TakerRoundState::ConflictBroadcast);
+    assert!(matches!(
+        &first_pass[0].action,
+        RecoveryAction::BroadcastConflict { lock_id: lid, .. } if lid == &lock_id
+    ));
+    assert_eq!(sim.mempool_len(), 1, "conflict tx must be in mempool");
+
+    // Second recovery pass before mining is idempotent (no double broadcast).
+    let second_pass = recovered_taker
+        .recover_rounds()
+        .await
+        .expect("second recover_rounds");
+    assert_eq!(second_pass.len(), 1);
+    assert_eq!(
+        second_pass[0].action,
+        RecoveryAction::AwaitingSettlement {
+            lock_id: lock_id.clone(),
+            state: TakerRoundState::ConflictBroadcast,
+        }
+    );
+
+    // Mine confirmation + depth blocks, sync hub, and settle via recover_rounds().
+    sim.mine(1 + depth);
+    hub.sync_from_sim(&sim);
+
+    let final_pass = recovered_taker
+        .recover_rounds()
+        .await
+        .expect("final recover_rounds");
+    assert_eq!(final_pass.len(), 1);
+    assert_eq!(final_pass[0].current_state, TakerRoundState::SettledRefunded);
+    assert_eq!(
+        final_pass[0].action,
+        RecoveryAction::SettledRefunded {
+            lock_id: lock_id.clone(),
+        }
+    );
+    assert!(recovered_taker.active_rounds().unwrap().is_empty());
+
+    // Taker recovered its locked ecash (minus small hub refund fee) and Maker settled Refund.
+    assert!(held_ecash(&taker_licash.wallet) > Msat::sats(initial_ecash - 10_000));
+    let maker_settled = maker.service.poll_settlements().await.unwrap();
+    assert_eq!(maker_settled.len(), 1);
+    assert_eq!(maker_settled[0].settled, Some(Settled::Refund));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Simulates a hard Taker process kill right after persisting `TakerRoundState::Finalized` and
+/// before `final_tx` reaches the Bitcoin mempool. On restart, `recover_rounds()` broadcasts the
+/// persisted finalized CoinJoin transaction and settles `SettledPaid`.
+#[tokio::test]
+async fn taker_crash_after_finalization_completes_coinjoin_on_recovery() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_sim = sim.new_wallet("taker");
+    sim.fund(&taker_sim, 5_500_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 193, None).await;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), 500_000);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let maker_fund = 5_070_000u64;
+    let maker = spawn_maker(&hub, &sim, 194, default_maker_config("maker-1"), maker_fund).await;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "zerochange-taker-crash-finalized-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state_db = temp_dir.join("taker.sqlite");
+    let depth = 1u32;
+    let equal_sat = 5_000_000u64;
+
+    {
+        let hit = Arc::new(tokio::sync::Notify::new());
+        let hanging_btc = Arc::new(SplitBackend::new(
+            HangOnBroadcastChain {
+                inner: sim.clone(),
+                hit: Arc::clone(&hit),
+            },
+            taker_sim,
+        ));
+        let transport = HttpTransport::direct(vec![maker.url.clone()]).unwrap();
+        let taker = TakerClient::open(taker_licash.wallet.clone(), hanging_btc, Some(&state_db))
+            .expect("open taker");
+
+        let cfg = RoundConfig {
+            hub_url: HUB_URL.to_string(),
+            mode: RoundMode::CoinJoin,
+            equal_sat,
+            payment_sat: None,
+            miner_fee_sat: 2_000,
+            conflict_fee_sat: 1_000,
+            min_makers: 1,
+            lock_expiry_blocks: 40,
+            min_depth: depth,
+            min_confirmations: 1,
+            recipient_address: None,
+            skip_broadcast_for_test: false,
+        };
+
+        // Abort `run_round` the instant `broadcast(&final_tx)` is entered (simulated SIGKILL).
+        tokio::select! {
+            res = taker.run_round(&transport, &cfg) => {
+                panic!("run_round should have been cancelled mid-broadcast, got {res:?}");
+            }
+            _ = hit.notified() => {}
+        }
+        assert_eq!(sim.mempool_len(), 0, "final_tx was not broadcast before crash");
+    }
+
+    // Restart keyless Taker against the persisted state DB.
+    let keyless_btc = Arc::new(SplitBackend::new(sim.clone(), NoSigningWallet));
+    let recovered_taker =
+        TakerClient::open(taker_licash.wallet.clone(), keyless_btc, Some(&state_db)).unwrap();
+
+    let interrupted = recovered_taker.interrupted_rounds().unwrap();
+    assert_eq!(interrupted.len(), 1);
+    assert_eq!(interrupted[0].state, TakerRoundState::Finalized);
+    assert!(interrupted[0].final_tx_hex.is_some());
+    let expected_txid = interrupted[0].coinjoin_txid;
+
+    // First recovery pass broadcasts the persisted finalized CoinJoin tx!
+    let pass1 = recovered_taker.recover_rounds().await.unwrap();
+    assert_eq!(pass1.len(), 1);
+    assert_eq!(pass1[0].previous_state, TakerRoundState::Finalized);
+    assert_eq!(pass1[0].current_state, TakerRoundState::Broadcast);
+    assert!(matches!(
+        &pass1[0].action,
+        RecoveryAction::BroadcastCoinJoin { txid, .. } if txid == &expected_txid.to_string()
+    ));
+    assert_eq!(sim.mempool_len(), 1);
+
+    // Mine + sync hub; second recovery pass settles `SettledPaid`.
+    sim.mine(1 + depth);
+    hub.sync_from_sim(&sim);
+
+    let pass2 = recovered_taker.recover_rounds().await.unwrap();
+    assert_eq!(pass2.len(), 1);
+    assert_eq!(pass2[0].current_state, TakerRoundState::SettledPaid);
+    assert!(matches!(
+        &pass2[0].action,
+        RecoveryAction::SettledPaid { txid, .. } if txid == &expected_txid.to_string()
+    ));
+    assert!(recovered_taker.active_rounds().unwrap().is_empty());
+
+    // Maker settles Pay for exact (excess + fee).
+    let expected_payout = (maker_fund - equal_sat) + maker.service.offer().fee_for(equal_sat);
+    let maker_settled = maker.service.poll_settlements().await.unwrap();
+    assert_eq!(maker_settled.len(), 1);
+    assert_eq!(maker_settled[0].settled, Some(Settled::Pay));
+    assert_eq!(held_ecash(&maker.licash.wallet), Msat::sats(expected_payout));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Simulates a crash in `TakerRoundState::Finalized` where the finalized CoinJoin is rejected on
+/// recovery (e.g. a Maker input was double-spent while Taker was down). `recover_rounds()` must
+/// automatically fall back to broadcasting the pre-signed conflict tx and refund the lock.
+#[tokio::test]
+async fn taker_crash_after_finalization_falls_back_to_conflict_when_coinjoin_rejected() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_sim = sim.new_wallet("taker");
+    sim.fund(&taker_sim, 5_500_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    let taker_licash = create_licash_wallet(&hub, 195, None).await;
+    let initial_ecash = 500_000u64;
+    let mint = hub.mint_payment(&taker_licash.wallet.address(), initial_ecash);
+    taker_licash.wallet.receive(&mint).expect("taker receive");
+
+    let maker = spawn_maker(&hub, &sim, 196, default_maker_config("maker-1"), 5_065_000).await;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "zerochange-taker-crash-fallback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state_db = temp_dir.join("taker.sqlite");
+    let depth = 1u32;
+
+    {
+        let hit = Arc::new(tokio::sync::Notify::new());
+        let hanging_btc = Arc::new(SplitBackend::new(
+            HangOnBroadcastChain {
+                inner: sim.clone(),
+                hit: Arc::clone(&hit),
+            },
+            taker_sim,
+        ));
+        let transport = HttpTransport::direct(vec![maker.url.clone()]).unwrap();
+        let taker = TakerClient::open(taker_licash.wallet.clone(), hanging_btc, Some(&state_db))
+            .expect("open taker");
+
+        let cfg = RoundConfig {
+            hub_url: HUB_URL.to_string(),
+            mode: RoundMode::CoinJoin,
+            equal_sat: 5_000_000,
+            payment_sat: None,
+            miner_fee_sat: 2_000,
+            conflict_fee_sat: 1_000,
+            min_makers: 1,
+            lock_expiry_blocks: 40,
+            min_depth: depth,
+            min_confirmations: 1,
+            recipient_address: None,
+            skip_broadcast_for_test: false,
+        };
+
+        tokio::select! {
+            res = taker.run_round(&transport, &cfg) => {
+                panic!("run_round should have been cancelled mid-broadcast, got {res:?}");
+            }
+            _ = hit.notified() => {}
+        }
+    }
+
+    // Restart with `FailingBroadcastChain` (rejects multi-input CoinJoin, accepts 1-input conflict).
+    let fallback_btc = Arc::new(SplitBackend::new(
+        FailingBroadcastChain { inner: sim.clone() },
+        NoSigningWallet,
+    ));
+    let recovered_taker =
+        TakerClient::open(taker_licash.wallet.clone(), fallback_btc, Some(&state_db)).unwrap();
+
+    let pass1 = recovered_taker.recover_rounds().await.unwrap();
+    assert_eq!(pass1.len(), 1);
+    assert_eq!(pass1[0].previous_state, TakerRoundState::Finalized);
+    assert_eq!(pass1[0].current_state, TakerRoundState::ConflictBroadcast);
+    assert!(matches!(
+        pass1[0].action,
+        RecoveryAction::BroadcastConflict { .. }
+    ));
+    assert_eq!(sim.mempool_len(), 1);
+
+    sim.mine(1 + depth);
+    hub.sync_from_sim(&sim);
+
+    let pass2 = recovered_taker.recover_rounds().await.unwrap();
+    assert_eq!(pass2.len(), 1);
+    assert_eq!(pass2[0].current_state, TakerRoundState::SettledRefunded);
+    assert!(recovered_taker.active_rounds().unwrap().is_empty());
+    assert!(held_ecash(&taker_licash.wallet) > Msat::sats(initial_ecash - 10_000));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Verifies that if `Wallet::lock_tx` fails before creating any lock (e.g. insufficient ecash),
+/// the `Locking` row is cleanly marked `Abandoned` so no stale recovery entries linger.
+#[tokio::test]
+async fn taker_failed_lock_tx_before_cert_marks_round_abandoned() {
+    let sim = SimChain::new(ChainProfile::Core30DefaultRegtest);
+    let hub = InProcessHub::new(HUB_URL, &sim);
+
+    let taker_btc = Arc::new(sim.new_wallet("taker"));
+    sim.fund(&taker_btc, 5_500_000).expect("fund taker");
+    hub.sync_from_sim(&sim);
+
+    // Taker has ZERO ecash on the hub, so `lock_tx` fails before recording any lock.
+    let taker_licash = create_licash_wallet(&hub, 197, None).await;
+    let maker = spawn_maker(&hub, &sim, 198, default_maker_config("maker-1"), 5_050_000).await;
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "zerochange-taker-failed-lock-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let state_db = temp_dir.join("taker.sqlite");
+
+    let transport = HttpTransport::direct(vec![maker.url.clone()]).unwrap();
+    let taker = TakerClient::open(taker_licash.wallet.clone(), taker_btc, Some(&state_db)).unwrap();
+    let err = taker
+        .run_round(
+            &transport,
+            &RoundConfig {
+                hub_url: HUB_URL.to_string(),
+                mode: RoundMode::CoinJoin,
+                equal_sat: 5_000_000,
+                payment_sat: None,
+                miner_fee_sat: 2_000,
+                conflict_fee_sat: 1_000,
+                min_makers: 1,
+                lock_expiry_blocks: 40,
+                min_depth: 1,
+                min_confirmations: 1,
+                recipient_address: None,
+                skip_broadcast_for_test: false,
+            },
+        )
+        .await
+        .expect_err("lock_tx with zero ecash must fail");
+    assert!(
+        err.to_string().contains("licash wallet error"),
+        "unexpected error: {err}"
+    );
+
+    assert!(taker.active_rounds().unwrap().is_empty());
+    let rounds = taker.list_rounds().unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!(rounds[0].state, TakerRoundState::Abandoned);
+    assert!(rounds[0].last_error.is_some());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
 }

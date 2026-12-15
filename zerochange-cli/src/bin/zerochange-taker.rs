@@ -21,7 +21,8 @@ use zerochange_cli::{
 };
 use zerochange_core::{
     build_nostr_client, CoinJoinOutcome, HttpTransport, MakerTransport, NostrTransport,
-    RoundConfig, TakerClient, DEFAULT_HTTP_TIMEOUT,
+    PersistedTakerRound, RecoveryAction, RoundConfig, TakerClient, TakerStore,
+    DEFAULT_HTTP_TIMEOUT,
 };
 use zerochange_proto::{MakerOffer, RoundMode};
 
@@ -45,7 +46,11 @@ enum TakerCommand {
     /// Execute a changeless CoinJoin (or PayJoin) round with one or more Makers.
     Coinjoin(Box<CoinjoinArgs>),
 
-    /// Print LiCash wallet hub balances, active locks, and owed tx-locks.
+    /// Recover interrupted or unsettled Taker rounds (re-broadcast finalized CoinJoin or pre-signed
+    /// conflict transaction and poll hub tx-lock settlement).
+    Recover(RecoverArgs),
+
+    /// Print LiCash wallet hub balances, active locks, owed tx-locks, and persisted Taker rounds.
     Status(StatusArgs),
 }
 
@@ -219,6 +224,11 @@ struct CoinjoinArgs {
     #[arg(long, value_enum, default_value_t = CliRoundMode::Coinjoin)]
     mode: CliRoundMode,
 
+    /// Optional path to the Taker SQLite crash-recovery state DB
+    /// (defaults to `<wallet>.zerochange-taker.sqlite`).
+    #[arg(long)]
+    state_db: Option<PathBuf>,
+
     /// Output the round outcome as JSON.
     #[arg(long, default_value_t = false)]
     json: bool,
@@ -287,6 +297,38 @@ impl CoinjoinArgs {
 }
 
 #[derive(Debug, Args)]
+struct RecoverArgs {
+    /// Path to the LiCash SQLite wallet file.
+    #[arg(long, env = "ZEROCHANGE_WALLET")]
+    wallet: PathBuf,
+
+    /// Optional LiCash hub URL to ensure is trusted and refreshed before recovering rounds.
+    #[arg(long, env = "ZEROCHANGE_HUB")]
+    hub: Option<String>,
+
+    /// Bitcoin Core JSON-RPC URL used as ChainSource for UTXO status and raw tx broadcast.
+    #[arg(long, env = "ZEROCHANGE_RPC_URL")]
+    rpc_url: String,
+
+    /// Bitcoin / LiCash network: regtest, mutinynet, signet, or bitcoin (mainnet).
+    #[arg(long, default_value = "mutinynet")]
+    network: String,
+
+    /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP requests.
+    #[arg(long)]
+    proxy: Option<String>,
+
+    /// Optional path to the Taker SQLite crash-recovery state DB
+    /// (defaults to `<wallet>.zerochange-taker.sqlite`).
+    #[arg(long)]
+    state_db: Option<PathBuf>,
+
+    /// Output recovery actions as JSON.
+    #[arg(long, default_value_t = false)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
 struct StatusArgs {
     /// Path to the LiCash SQLite wallet file.
     #[arg(long, env = "ZEROCHANGE_WALLET")]
@@ -299,6 +341,11 @@ struct StatusArgs {
     /// Optional SOCKS5h proxy URL (e.g. socks5h://127.0.0.1:9050) for LiCash hub HTTP requests.
     #[arg(long)]
     proxy: Option<String>,
+
+    /// Optional path to the Taker SQLite crash-recovery state DB
+    /// (defaults to `<wallet>.zerochange-taker.sqlite`).
+    #[arg(long)]
+    state_db: Option<PathBuf>,
 
     /// Output wallet status as JSON.
     #[arg(long, default_value_t = false)]
@@ -412,6 +459,41 @@ struct StatusJson {
     balances: Vec<BalanceJson>,
     locks: Vec<LockJson>,
     owed_tx_locks: Vec<OwedTxLockJson>,
+    taker_rounds: Vec<TakerRoundJson>,
+}
+
+#[derive(Debug, Serialize)]
+struct TakerRoundJson {
+    round_id: String,
+    hub_url: String,
+    mode: RoundMode,
+    equal_sat: u64,
+    coinjoin_txid: String,
+    conflict_txid: String,
+    lock_id: Option<String>,
+    lock_expiry: u32,
+    min_depth: u32,
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
+}
+
+impl From<&PersistedTakerRound> for TakerRoundJson {
+    fn from(r: &PersistedTakerRound) -> Self {
+        Self {
+            round_id: r.round_id.clone(),
+            hub_url: r.hub_url.clone(),
+            mode: r.mode,
+            equal_sat: r.equal_sat,
+            coinjoin_txid: r.coinjoin_txid.to_string(),
+            conflict_txid: r.conflict_txid.to_string(),
+            lock_id: r.lock_id.clone(),
+            lock_expiry: r.lock_expiry,
+            min_depth: r.min_depth,
+            state: r.state.as_str().to_string(),
+            last_error: r.last_error.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -452,8 +534,18 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         TakerCommand::Offers(args) => run_offers(args).await,
         TakerCommand::Coinjoin(args) => run_coinjoin(*args).await,
+        TakerCommand::Recover(args) => run_recover(args).await,
         TakerCommand::Status(args) => run_status(args).await,
     }
+}
+
+fn resolved_taker_state_db(wallet: &std::path::Path, explicit: Option<&PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.clone();
+    }
+    let mut os = wallet.as_os_str().to_os_string();
+    os.push(".zerochange-taker.sqlite");
+    PathBuf::from(os)
 }
 
 fn format_modes(modes: &[RoundMode]) -> String {
@@ -673,7 +765,25 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
         }
     }
 
-    let taker = TakerClient::new(wallet, btc);
+    let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
+    let taker = TakerClient::open(wallet, btc, Some(&state_db)).with_context(|| {
+        format!(
+            "failed to open Taker recovery state DB at '{}'",
+            state_db.display()
+        )
+    })?;
+    let interrupted = taker
+        .interrupted_rounds()
+        .context("failed to query interrupted Taker rounds")?;
+    if !interrupted.is_empty() {
+        bail!(
+            "found {} interrupted Taker round(s) in '{}' (first round_id={}, state={}); run `zerochange-taker recover` before starting a new round",
+            interrupted.len(),
+            state_db.display(),
+            interrupted[0].round_id,
+            interrupted[0].state,
+        );
+    }
     let round_cfg = RoundConfig {
         hub_url: args.hub.clone(),
         mode: args.mode.into(),
@@ -799,6 +909,99 @@ async fn run_coinjoin(args: CoinjoinArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn run_recover(args: RecoverArgs) -> anyhow::Result<()> {
+    let (btc_network, chain_profile) = parse_network(&args.network)?;
+    let wallet = match args.hub.as_deref() {
+        Some(hub) => open_licash_wallet(&args.wallet, hub, args.proxy.as_deref()).await?,
+        None => open_licash_wallet_offline(&args.wallet, args.proxy.as_deref())?,
+    };
+    if wallet.network() != chain_profile {
+        bail!(
+            "LiCash wallet network '{}' does not match --network '{}'",
+            wallet.network(),
+            chain_profile
+        );
+    }
+
+    // Recovery only needs a ChainSource (get_txout + broadcast + checkpoints); no wallet keys needed.
+    let btc = open_bitcoin_backend(
+        &args.rpc_url,
+        btc_network,
+        chain_profile,
+        &args.wallet,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let tip = wire_chain_checkpoints(&wallet, Arc::clone(&btc)).await?;
+    let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
+
+    let taker = TakerClient::open(wallet, btc, Some(&state_db)).with_context(|| {
+        format!(
+            "failed to open Taker recovery state DB at '{}'",
+            state_db.display()
+        )
+    })?;
+
+    tracing::info!(
+        network = %chain_profile.name(),
+        tip_height = tip.height,
+        state_db = %state_db.display(),
+        "checking persisted Taker rounds for crash recovery"
+    );
+    let recovered = taker
+        .recover_rounds()
+        .await
+        .context("failed to recover persisted Taker rounds")?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&recovered)?);
+        return Ok(());
+    }
+
+    if recovered.is_empty() {
+        println!("No active Taker rounds to recover.");
+        return Ok(());
+    }
+
+    println!("Recovered Taker Rounds ({}):", recovered.len());
+    for r in &recovered {
+        let detail = match &r.action {
+            RecoveryAction::SettledPaid { lock_id, txid } => {
+                format!("settled_paid (lock={}, txid={txid})", &lock_id[..lock_id.len().min(16)])
+            }
+            RecoveryAction::SettledRefunded { lock_id } => {
+                format!("settled_refunded (lock={})", &lock_id[..lock_id.len().min(16)])
+            }
+            RecoveryAction::Abandoned { reason } => format!("abandoned ({reason})"),
+            RecoveryAction::BroadcastCoinJoin { lock_id, txid } => {
+                format!(
+                    "broadcast_coinjoin (lock={}, txid={txid})",
+                    &lock_id[..lock_id.len().min(16)]
+                )
+            }
+            RecoveryAction::BroadcastConflict {
+                lock_id,
+                conflict_txid,
+            } => format!(
+                "broadcast_conflict (lock={}, conflict_txid={conflict_txid})",
+                &lock_id[..lock_id.len().min(16)]
+            ),
+            RecoveryAction::AwaitingSettlement { lock_id, state } => format!(
+                "awaiting_settlement (lock={}, state={state})",
+                &lock_id[..lock_id.len().min(16)]
+            ),
+        };
+        println!(
+            "  {} [{} -> {}] {}",
+            r.round_id, r.previous_state, r.current_state, detail
+        );
+    }
+
+    Ok(())
+}
+
 async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let wallet = match args.hub.as_deref() {
         Some(hub) => open_licash_wallet(&args.wallet, hub, args.proxy.as_deref()).await?,
@@ -812,6 +1015,20 @@ async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
     let owed_tx_locks = wallet
         .owed_tx_locks()
         .context("failed to query owed tx-locks")?;
+    let state_db = resolved_taker_state_db(&args.wallet, args.state_db.as_ref());
+    let taker_rounds = if state_db.exists() {
+        TakerStore::open(Some(&state_db))
+            .with_context(|| {
+                format!(
+                    "failed to open Taker recovery state DB at '{}'",
+                    state_db.display()
+                )
+            })?
+            .list_rounds()
+            .context("failed to read persisted Taker rounds")?
+    } else {
+        Vec::new()
+    };
 
     if args.json {
         let dto = StatusJson {
@@ -850,6 +1067,7 @@ async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                     settled: o.settled.map(format_settled),
                 })
                 .collect(),
+            taker_rounds: taker_rounds.iter().map(TakerRoundJson::from).collect(),
         };
         println!("{}", serde_json::to_string_pretty(&dto)?);
         return Ok(());
@@ -914,6 +1132,23 @@ async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
                 o.expiry,
                 o.depth,
                 settled
+            );
+        }
+    }
+
+    println!("\nPersisted Taker Rounds ({}):", taker_rounds.len());
+    if taker_rounds.is_empty() {
+        println!("  (none)");
+    } else {
+        for r in &taker_rounds {
+            let lock_prefix = r
+                .lock_id
+                .as_deref()
+                .map(|id| &id[..id.len().min(16)])
+                .unwrap_or("none");
+            println!(
+                "  {} [{}] hub={} equal_sat={} lock={} expiry={} txid={}",
+                r.round_id, r.state, r.hub_url, r.equal_sat, lock_prefix, r.lock_expiry, r.coinjoin_txid
             );
         }
     }
@@ -1192,6 +1427,43 @@ mod tests {
                 assert!(err.to_string().contains("exactly one"));
             }
             other => panic!("expected Coinjoin subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_taker_recover_subcommand_and_state_db_resolution() {
+        let cli = TakerCli::try_parse_from([
+            "zerochange-taker",
+            "recover",
+            "--wallet",
+            "/tmp/taker.sqlite",
+            "--rpc-url",
+            "http://127.0.0.1:18443",
+            "--network",
+            "regtest",
+            "--state-db",
+            "/tmp/custom-taker-state.sqlite",
+            "--json",
+        ])
+        .unwrap();
+
+        match cli.command {
+            TakerCommand::Recover(args) => {
+                assert_eq!(args.wallet, PathBuf::from("/tmp/taker.sqlite"));
+                assert_eq!(args.rpc_url, "http://127.0.0.1:18443");
+                assert_eq!(args.network, "regtest");
+                assert!(args.hub.is_none());
+                assert!(args.json);
+                assert_eq!(
+                    resolved_taker_state_db(&args.wallet, args.state_db.as_ref()),
+                    PathBuf::from("/tmp/custom-taker-state.sqlite")
+                );
+                assert_eq!(
+                    resolved_taker_state_db(&args.wallet, None),
+                    PathBuf::from("/tmp/taker.sqlite.zerochange-taker.sqlite")
+                );
+            }
+            other => panic!("expected Recover subcommand, got {other:?}"),
         }
     }
 }

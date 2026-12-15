@@ -9,7 +9,10 @@ use zerochange_btc::BtcError;
 use zerochange_proto::ProtoError;
 
 pub use maker::{HeadroomContext, HeadroomProvider, MakerConfig, MakerReject, MakerService, StaticCapHeadroom};
-pub use taker::{CoinJoinOutcome, RoundConfig, TakerClient};
+pub use taker::{
+    CoinJoinOutcome, PersistedTakerRound, RecoveredRound, RecoveryAction, RoundConfig, TakerClient,
+    TakerRoundState, TakerStore,
+};
 pub use transport::http::{maker_router, HttpRoundSession, HttpTransport, DEFAULT_HTTP_TIMEOUT};
 pub use transport::nostr::{
     build_nostr_client, discover_makers, DiscoveredMaker, NostrMakerNode, NostrRpcRequest,

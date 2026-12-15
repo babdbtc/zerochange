@@ -57,19 +57,21 @@ What works today:
   unilateral-exit reveal guard + live `ContractHeadroom` (with `--allow-unprotected-dev`
   override on test networks), and background `tx-lock` settlement polling
 - Taker CLI (`zerochange-taker`) with Nostr and HTTP offer discovery, concurrent
-  maker fills/signing, automatic conflict-tx abort on post-lock failures, and
-  arbitrary-amount 2-party PayJoin mode (`--mode payjoin --payment-sat`)
+  maker fills/signing, SQLite crash-recovery persistence (pre-signed conflict
+  transactions persisted before `lock_tx`, finalized CoinJoin persisted before
+  broadcast, `zerochange-taker recover` keyless recovery subcommand), automatic
+  conflict-tx abort on post-lock failures, and arbitrary-amount 2-party PayJoin
+  mode (`--mode payjoin --payment-sat`)
 - Full cryptographic integration tests against an in-process `licash-hub`,
   in-process Nostr `MockRelay`, `BdkWallet`, and P2WPKH simulator (`SimChain`),
   covering HTTP, Nostr-only, BDK + PoDLE, and arbitrary-amount PayJoin happy
   paths, flaky-maker conflict refunds, taker withholding expiry pay,
-  broadcast-failure conflict refunds, unoffered-input attack rejection,
-  concurrent sign/abort race protection, PoDLE replay, TTL expiry, and restart
-  persistence
+  broadcast-failure conflict refunds, keyless taker crash recovery (post-lock
+  conflict refund, post-finalization CoinJoin completion, and rejected-CoinJoin
+  conflict fallback), unoffered-input attack rejection, concurrent sign/abort
+  race protection, PoDLE replay, TTL expiry, and restart persistence
 
 What is not built yet:
-- Taker crash-recovery persistence for in-flight `tx-lock`s / pre-signed conflict
-  transactions (required before mainnet use)
 - Esplora / Electrum `ChainSource` implementation (currently BDK syncs via
   Bitcoin Core JSON-RPC)
 - Multi-UTXO Maker coin selection and dynamic feerate estimation
@@ -148,6 +150,17 @@ to use a local BDK P2WPKH descriptor wallet with full Taker PoDLE support.
 For an arbitrary-amount 2-party changeless PayJoin (no equal-output
 fingerprint), pass `--mode payjoin --payment-sat <amount> --recipient <addr>`
 with `--equal-sat` set to the Maker's onchain output denomination.
+
+If a taker process is interrupted mid-round, recover in-flight `tx-lock`s
+(re-broadcasting the persisted finalized CoinJoin or pre-signed conflict
+transaction and polling hub settlement, without requiring Bitcoin signing keys):
+
+```sh
+cargo run --bin zerochange-taker -- recover \
+  --wallet ./taker.sqlite \
+  --rpc-url http://licash:licash@127.0.0.1:18443 \
+  --network regtest
+```
 
 ## License
 

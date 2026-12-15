@@ -100,8 +100,12 @@ SQLite, and replies with:
 
 ### 3. Lock and sign (`POST /v1/sign`)
 
-Taker builds `X`, calls `Wallet::lock_tx(hub, payees, stripped_tx, terms)` once
-for all makers, and sends `SignRequest { round_id, psbt_base64, tx_handover_hex, min_depth, expiry }`
+Before calling `Wallet::lock_tx`, the taker pre-signs and finalizes its conflict
+transaction spending its first input back to `taker.change_address` and persists
+it to SQLite (`TakerStore`, state `locking`). Taker then calls
+`Wallet::lock_tx(hub, payees, stripped_tx, terms)` once for all makers, records
+`lock_id` (`locked`), and sends
+`SignRequest { round_id, psbt_base64, tx_handover_hex, min_depth, expiry }`
 to all makers concurrently.
 
 Before signing, each maker checks:
@@ -124,17 +128,23 @@ Pre-sign cancellation takes `AbortRequest { round_id, abort_token, reason }`:
   (signed UTXOs are never released until the `tx-lock` settles onchain).
 - Otherwise the reservation and UTXOs are freed immediately.
 
-### 5. Broadcast or conflict refund
+### 5. Broadcast, conflict refund, and crash recovery
 
 - Happy path: taker signs its inputs, merges and finalizes all P2WPKH witnesses,
-  and broadcasts `X`. Once buried at `depth`, makers settle via
+  persists the finalized `X` to `TakerStore` (`finalized`), and broadcasts `X`
+  (`broadcast`). Once buried at `depth`, makers settle via
   `Wallet::follow_owed_tx_lock` (`Settled::Pay`) and the taker settles via
   `Wallet::follow_lock` (`LockState::Paid`).
 - Post-lock failure: if any maker fails to sign, returns an invalid partial PSBT,
   or if taker signing, finalization, or broadcast fails after `lock_tx`, the
-  taker builds and broadcasts a conflict transaction spending its first input
-  back to `taker.change_address`. Once buried at `depth`, the hub settles the
-  `tx-lock` as `Settled::Refund`.
+  taker broadcasts its pre-signed conflict transaction (`conflict_broadcast`).
+  Once buried at `depth`, the hub settles the `tx-lock` as `Settled::Refund`.
+- Crash recovery (`zerochange-taker recover` / `TakerClient::recover_rounds`):
+  on restart after an interruption, the taker resolves any missing `lock_id` from
+  `Wallet::locks()`, polls `Wallet::follow_lock`, broadcasts the persisted
+  finalized `X` (falling back to the pre-signed conflict tx if rejected) for
+  `finalized` rounds, or broadcasts the pre-signed conflict tx for `locking` /
+  `locked` rounds—without requiring Bitcoin wallet signing keys.
 - Withholding: if neither `X` nor a conflict confirms by `expiry + depth`,
   Licash's `tx-lock` rules settle `Settled::Pay` by default so the taker cannot
   hold maker signatures for free.
